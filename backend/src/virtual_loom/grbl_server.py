@@ -23,6 +23,10 @@ TickCallback = Callable[[], Awaitable[None]]
 LogCallback = Callable[[GCodeLogEntry], Awaitable[None]]
 
 
+class _MotionAbortedError(Exception):
+    """Internal signal used to abort an in-flight move/dwell without cancelling the worker."""
+
+
 @dataclass
 class _MoveSegment:
     start_x: float
@@ -93,9 +97,9 @@ class GrblMotionEngine:
     async def soft_reset(self) -> None:
         """Immediate soft reset (\\x18): abort motion, lift Z, clear alarm."""
         if self._active_move is not None and not self._active_move.done_future.done():
-            self._active_move.done_future.cancel()
+            self._active_move.done_future.set_exception(_MotionAbortedError())
         if self._active_dwell is not None and not self._active_dwell.done_future.done():
-            self._active_dwell.done_future.cancel()
+            self._active_dwell.done_future.set_exception(_MotionAbortedError())
         self._active_move = None
         self._active_dwell = None
         self._alarm_active = False
@@ -106,6 +110,10 @@ class GrblMotionEngine:
         await self.touch_router.update(
             self.world.gantry.x_mm, self.world.gantry.y_mm, False
         )
+
+    def reset_line_counter(self) -> None:
+        """Reset the fault-injection G-code line counter."""
+        self._line_counter = 0
 
     async def step(self, dt_sec: float) -> None:
         """Advance interpolation by one simulation tick."""
@@ -183,7 +191,11 @@ class GrblMotionEngine:
                 await self._record_log(cleaned, resp.strip(), t0)
                 return resp
 
-        resp = await self._dispatch_command(upper)
+        try:
+            resp = await self._dispatch_command(upper)
+        except _MotionAbortedError:
+            await self._record_log(cleaned, "<ABORTED>", t0)
+            return None
         await self._record_log(cleaned, resp.strip(), t0)
         return resp
 
@@ -434,6 +446,7 @@ class GrblTcpServer:
             if self._active_writer is writer:
                 self._active_writer = None
                 self.engine.world.grbl_connected = False
+                await self.engine.soft_reset()
             writer.close()
 
     async def _command_worker(

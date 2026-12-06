@@ -228,13 +228,13 @@ export class GantryBuilder {
     const cx = (wa.x_min + wa.x_max) / 2;
     const cy = (wa.y_min + wa.y_max) / 2;
     const mastZ = wa.y_min - 50;
-    const topY = 365;
+    const topY = 498;
 
     // Vertical 2020 mast + horizontal cantilever arm
     this.addExtrusionBeam(this.root, 20, topY - 175, 20, cx, (topY + 175) / 2, mastZ);
     this.addExtrusionBeam(this.root, 20, 20, cy - mastZ + 10, cx, topY, (cy + mastZ) / 2);
 
-    // Overhead 4K Sentry Camera housing + lens
+    // Overhead 4K Sentry Camera housing + lens (lens bottom at Y=461 > sentry camera Y=460)
     const camBodyGeo = new THREE.BoxGeometry(36, 24, 36);
     const camBody = new THREE.Mesh(camBodyGeo, this.carriageMat);
     camBody.position.set(cx, topY - 20, cy);
@@ -242,7 +242,7 @@ export class GantryBuilder {
 
     const lensGeo = new THREE.CylinderGeometry(10, 12, 14, 16);
     const lens = new THREE.Mesh(lensGeo, this.stylusTipMat);
-    lens.position.set(cx, topY - 36, cy);
+    lens.position.set(cx, topY - 30, cy);
     this.root.add(lens);
   }
 
@@ -273,15 +273,15 @@ export class GantryBuilder {
     solenoid.position.set(0, -35, 0);
     this.stylusGroup.add(solenoid);
 
-    const shaftGeo = new THREE.CylinderGeometry(3.5, 3.5, 65, 12);
+    const shaftGeo = new THREE.CylinderGeometry(3.5, 3.5, 73.5, 12);
     const shaft = new THREE.Mesh(shaftGeo, this.extrusionMat);
-    shaft.position.set(0, -85, 0);
+    shaft.position.set(0, -89.25, 0);
     this.stylusGroup.add(shaft);
 
     const tipGeo = new THREE.ConeGeometry(4.5, 16, 16);
     tipGeo.rotateX(Math.PI);
     const tip = new THREE.Mesh(tipGeo, this.stylusTipMat);
-    tip.position.set(0, -125, 0);
+    tip.position.set(0, -133.5, 0);
     this.stylusGroup.add(tip);
 
     this.xCarriage.add(this.stylusGroup);
@@ -308,9 +308,9 @@ export class GantryBuilder {
     const moved = Math.hypot(xMm - this.lastX, yMm - this.lastY) > 0.15;
     if (moved || zDown !== this.lastZDown) {
       if (zDown) {
-        this.pushTrailPoint(this.touchPositions, this.touchGeo, "touch", xMm, 1.5, yMm);
+        this.pushTrailPoint(this.touchPositions, this.touchGeo, "touch", xMm, 8.8, yMm);
       } else {
-        this.pushTrailPoint(this.rapidPositions, this.rapidGeo, "rapid", xMm, 8.0, yMm);
+        this.pushTrailPoint(this.rapidPositions, this.rapidGeo, "rapid", xMm, 15.0, yMm);
         this.rapidLine.computeLineDistances();
       }
       this.lastX = xMm;

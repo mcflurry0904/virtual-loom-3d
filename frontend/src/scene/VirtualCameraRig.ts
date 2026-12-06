@@ -3,6 +3,13 @@ import { stageSocket } from "../services/stageSocket";
 import type { CameraConfig, GantryState } from "../types/protocol";
 import type { CameraRigHook } from "./LoomStage";
 
+const LINEAR_TO_SRGB_LUT = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  const lin = i / 255;
+  const srgb = lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+  LINEAR_TO_SRGB_LUT[i] = Math.min(255, Math.max(0, Math.round(srgb * 255)));
+}
+
 export type PreviewFrameCallback = (camId: "sentry" | "hand", dataUrl: string) => void;
 
 interface CameraStreamState {
@@ -22,6 +29,7 @@ interface CameraStreamState {
 export class VirtualCameraRig implements CameraRigHook {
   private readonly streams: Record<"sentry" | "hand", CameraStreamState>;
   private onPreview: PreviewFrameCallback | null = null;
+  private previewEnabled = false;
 
   constructor(configs?: Record<string, CameraConfig>) {
     this.streams = {
@@ -49,6 +57,10 @@ export class VirtualCameraRig implements CameraRigHook {
 
   public setOnPreview(cb: PreviewFrameCallback | null): void {
     this.onPreview = cb;
+  }
+
+  public setPreviewEnabled(enabled: boolean): void {
+    this.previewEnabled = enabled;
   }
 
   public updateConfigs(configs: Record<string, CameraConfig>): void {
@@ -146,14 +158,22 @@ export class VirtualCameraRig implements CameraRigHook {
     renderer.readRenderTargetPixels(s.target, 0, 0, w, h, s.pixelBuf);
     renderer.setRenderTarget(prevTarget);
 
-    // Flip Y from WebGL bottom-left to Canvas top-left
+    // Flip Y from WebGL bottom-left to Canvas top-left and apply Linear-to-sRGB LUT
     const imgData = s.ctx.createImageData(w, h);
     const dst = imgData.data;
+    const src = s.pixelBuf;
     const rowBytes = w * 4;
     for (let y = 0; y < h; y++) {
       const srcOff = (h - 1 - y) * rowBytes;
       const dstOff = y * rowBytes;
-      dst.set(s.pixelBuf.subarray(srcOff, srcOff + rowBytes), dstOff);
+      for (let k = 0; k < rowBytes; k += 4) {
+        const si = srcOff + k;
+        const di = dstOff + k;
+        dst[di] = LINEAR_TO_SRGB_LUT[src[si]];
+        dst[di + 1] = LINEAR_TO_SRGB_LUT[src[si + 1]];
+        dst[di + 2] = LINEAR_TO_SRGB_LUT[src[si + 2]];
+        dst[di + 3] = src[si + 3];
+      }
     }
 
     // Optional noise
@@ -190,7 +210,7 @@ export class VirtualCameraRig implements CameraRigHook {
         void blob.arrayBuffer().then((buf) => {
           stageSocket.sendCameraFrame(s.channelId, frameId, tsMs, new Uint8Array(buf), flags);
         });
-        if (this.onPreview) {
+        if (this.previewEnabled && this.onPreview) {
           const url = URL.createObjectURL(blob);
           this.onPreview(s.id, url);
         }

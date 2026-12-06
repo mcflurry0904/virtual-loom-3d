@@ -67,13 +67,46 @@ def test_slots_crud_upsert_and_export_yaml() -> None:
         r_yaml = client.get("/api/slots/export-phones-yaml")
         assert r_yaml.status_code == 200
         parsed = yaml.safe_load(r_yaml.text)
+        assert isinstance(parsed["phones"], dict)
         assert len(parsed["phones"]) == 2
-        assert len(parsed["phones"][0]["calibration_points"]["physical_mm"]) == 4
+        assert set(parsed["phones"].keys()) == {"phone_01", "phone_02"}
+        phone_01 = parsed["phones"]["phone_01"]
+        assert "screen_resolution" in phone_01
+        assert "safe_margin_mm" in phone_01
+        assert len(phone_01["calibration_points"]["pixel"]) == 4
+        assert len(phone_01["calibration_points"]["physical_mm"]) == 4
 
         # DELETE slot
         r_del = client.delete("/api/slots/phone_02")
         assert r_del.status_code == 200
         assert client.delete("/api/slots/phone_02").status_code == 404
+
+
+def test_patch_slot_preserves_pose_drifted_on_non_pose_patch() -> None:
+    with _make_client() as client:
+        # Mark slot as drifted (simulating physical drag)
+        r_drift = client.patch("/api/slots/phone_01", json={"pose_drifted": True})
+        assert r_drift.status_code == 200
+        assert r_drift.json()["pose_drifted"] is True
+
+        # Non-pose patches must preserve pose_drifted=True
+        r_mock = client.patch("/api/slots/phone_01", json={"mock_mode": "feed_scroll"})
+        assert r_mock.status_code == 200
+        assert r_mock.json()["mock_mode"] == "feed_scroll"
+        assert r_mock.json()["pose_drifted"] is True
+
+        r_model = client.patch("/api/slots/phone_01", json={"model_name": "Test-Phone"})
+        assert r_model.status_code == 200
+        assert r_model.json()["model_name"] == "Test-Phone"
+        assert r_model.json()["pose_drifted"] is True
+
+        # Updating pose clears pose_drifted to False
+        r_pose = client.patch(
+            "/api/slots/phone_01",
+            json={"pose": {"center_mm": [56.0, 100.0], "yaw_deg": 0.0}},
+        )
+        assert r_pose.status_code == 200
+        assert r_pose.json()["pose_drifted"] is False
 
 
 def test_power_faults_cameras_and_mock_phone() -> None:

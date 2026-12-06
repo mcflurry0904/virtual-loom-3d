@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CameraPreviewDock } from "./components/CameraPreviewDock";
+import { CameraPreviewDock, type CameraPreviewDockHandle } from "./components/CameraPreviewDock";
 import { RightSidebar, type SidebarTabId } from "./components/RightSidebar";
 import { StageViewport } from "./components/StageViewport";
 import { TopBar, type TopBarHandle } from "./components/TopBar";
@@ -20,13 +20,13 @@ import type {
 
 export function App() {
   const topBarRef = useRef<TopBarHandle>(null);
+  const cameraDockRef = useRef<CameraPreviewDockHandle>(null);
   const stageRef = useRef<LoomStage | null>(null);
   const rigRef = useRef<VirtualCameraRig | null>(null);
 
   const [wsConnected, setWsConnected] = useState(false);
   const [dragEnabled, setDragEnabled] = useState(false);
   const [cameraDockOpen, setCameraDockOpen] = useState(false);
-  const [previews, setPreviews] = useState<{ sentry?: string; hand?: string }>({});
   const [slots, setSlots] = useState<SlotState[]>([]);
   const [selectedSlotId, setSelectedSlotId] = useState<string | null>(null);
   const [cameras, setCameras] = useState<Record<string, CameraConfig>>({});
@@ -46,11 +46,7 @@ export function App() {
     stageRef.current = stage;
     const rig = new VirtualCameraRig();
     rig.setOnPreview((camId, url) => {
-      setPreviews((prev) => {
-        const old = prev[camId];
-        if (old) URL.revokeObjectURL(old);
-        return { ...prev, [camId]: url };
-      });
+      cameraDockRef.current?.updatePreview(camId, url);
     });
     rigRef.current = rig;
     stage.setCameraRig(rig);
@@ -66,6 +62,10 @@ export function App() {
       (slotId) => setSelectedSlotId(slotId)
     );
   }, []);
+
+  useEffect(() => {
+    rigRef.current?.setPreviewEnabled(cameraDockOpen);
+  }, [cameraDockOpen]);
 
   useEffect(() => {
     const unsubConn = stageSocket.onConnection(setWsConnected);
@@ -149,7 +149,7 @@ export function App() {
           dragEnabled={dragEnabled}
           onToggleDrag={() => setDragEnabled((v) => !v)}
         >
-          <CameraPreviewDock open={cameraDockOpen} previews={previews} cameras={cameras} />
+          <CameraPreviewDock ref={cameraDockRef} open={cameraDockOpen} cameras={cameras} />
         </StageViewport>
         <RightSidebar renderTab={renderTab} />
       </div>

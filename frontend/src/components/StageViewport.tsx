@@ -77,6 +77,11 @@ export function StageViewport({
           <input type="checkbox" checked={dragEnabled} onChange={onToggleDrag} />
           允许拖歪手机
         </label>
+        {dragEnabled && (
+          <span style={{ fontSize: 11, color: "var(--text-secondary)", userSelect: "none" }}>
+            拖拽平移 / Shift+拖拽旋转
+          </span>
+        )}
       </div>
 
       {children}

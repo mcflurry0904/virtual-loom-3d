@@ -7,10 +7,15 @@ export class PhoneSlotMesh {
 
   private readonly bodyMat: THREE.MeshStandardMaterial;
   private readonly outlineMat: THREE.LineBasicMaterial;
+  private readonly screenMat: THREE.MeshBasicMaterial;
+  private readonly bodyMesh: THREE.Mesh;
+  private readonly outlineMesh: THREE.LineSegments;
+  private readonly screenMesh: THREE.Mesh;
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly texture: THREE.CanvasTexture;
 
+  private builtSizeMm: [number, number, number];
   private tapCount = 0;
   private scrollY = 0;
   private activePointer: [number, number] | null = null;
@@ -20,6 +25,7 @@ export class PhoneSlotMesh {
   constructor(slot: SlotState) {
     this.slot = slot;
     const [w, h, t] = slot.physical_size_mm;
+    this.builtSizeMm = [w, h, t];
 
     this.bodyMat = new THREE.MeshStandardMaterial({
       color: 0x334155,
@@ -27,13 +33,13 @@ export class PhoneSlotMesh {
       metalness: 0.1,
     });
     const bodyGeo = new THREE.BoxGeometry(w, t, h);
-    const bodyMesh = new THREE.Mesh(bodyGeo, this.bodyMat);
-    bodyMesh.userData.slotId = slot.slot_id;
-    this.group.add(bodyMesh);
+    this.bodyMesh = new THREE.Mesh(bodyGeo, this.bodyMat);
+    this.bodyMesh.userData.slotId = slot.slot_id;
+    this.group.add(this.bodyMesh);
 
     this.outlineMat = new THREE.LineBasicMaterial({ color: 0x475569 });
-    const outline = new THREE.LineSegments(new THREE.EdgesGeometry(bodyGeo), this.outlineMat);
-    this.group.add(outline);
+    this.outlineMesh = new THREE.LineSegments(new THREE.EdgesGeometry(bodyGeo), this.outlineMat);
+    this.group.add(this.outlineMesh);
 
     this.canvas = document.createElement("canvas");
     this.canvas.width = 360;
@@ -47,13 +53,13 @@ export class PhoneSlotMesh {
     this.texture.minFilter = THREE.LinearFilter;
     this.texture.magFilter = THREE.LinearFilter;
 
-    const screenGeo = new THREE.PlaneGeometry(w - 4, h - 6);
+    const screenGeo = new THREE.PlaneGeometry(Math.max(1, w - 4), Math.max(1, h - 6));
     screenGeo.rotateX(-Math.PI / 2);
-    const screenMat = new THREE.MeshBasicMaterial({ map: this.texture });
-    const screenMesh = new THREE.Mesh(screenGeo, screenMat);
-    screenMesh.position.y = t / 2 + 0.15;
-    screenMesh.userData.slotId = slot.slot_id;
-    this.group.add(screenMesh);
+    this.screenMat = new THREE.MeshBasicMaterial({ map: this.texture });
+    this.screenMesh = new THREE.Mesh(screenGeo, this.screenMat);
+    this.screenMesh.position.y = t / 2 + 0.15;
+    this.screenMesh.userData.slotId = slot.slot_id;
+    this.group.add(this.screenMesh);
 
     this.syncSlot(slot);
     this.redrawScreen();
@@ -61,7 +67,32 @@ export class PhoneSlotMesh {
 
   public syncSlot(slot: SlotState): void {
     this.slot = slot;
-    const [, , t] = slot.physical_size_mm;
+    const [w, h, t] = slot.physical_size_mm;
+    if (
+      w !== this.builtSizeMm[0] ||
+      h !== this.builtSizeMm[1] ||
+      t !== this.builtSizeMm[2]
+    ) {
+      const oldBodyGeo = this.bodyMesh.geometry;
+      const oldOutlineGeo = this.outlineMesh.geometry;
+      const oldScreenGeo = this.screenMesh.geometry;
+
+      const newBodyGeo = new THREE.BoxGeometry(w, t, h);
+      const newOutlineGeo = new THREE.EdgesGeometry(newBodyGeo);
+      const newScreenGeo = new THREE.PlaneGeometry(Math.max(1, w - 4), Math.max(1, h - 6));
+      newScreenGeo.rotateX(-Math.PI / 2);
+
+      this.bodyMesh.geometry = newBodyGeo;
+      this.outlineMesh.geometry = newOutlineGeo;
+      this.screenMesh.geometry = newScreenGeo;
+      this.screenMesh.position.y = t / 2 + 0.15;
+
+      oldBodyGeo.dispose();
+      oldOutlineGeo.dispose();
+      oldScreenGeo.dispose();
+      this.builtSizeMm = [w, h, t];
+    }
+
     this.group.position.set(slot.pose.center_mm[0], t / 2, slot.pose.center_mm[1]);
     // Clockwise yaw_deg in Y-down plane -> negative rotation around +Y_3d
     this.group.rotation.y = -THREE.MathUtils.degToRad(slot.pose.yaw_deg);
@@ -189,8 +220,12 @@ export class PhoneSlotMesh {
   }
 
   public dispose(): void {
+    this.bodyMesh.geometry.dispose();
+    this.outlineMesh.geometry.dispose();
+    this.screenMesh.geometry.dispose();
     this.texture.dispose();
     this.bodyMat.dispose();
     this.outlineMat.dispose();
+    this.screenMat.dispose();
   }
 }

@@ -13,7 +13,11 @@ export function SlotsTab({ slots, selectedSlotId, onSelectSlot }: SlotsTabProps)
   const [exportedYaml, setExportedYaml] = useState<string | null>(null);
 
   const handleAddSlot = async () => {
-    const idx = slots.length + 1;
+    const existingIds = new Set(slots.map((s) => s.slot_id));
+    let idx = 1;
+    while (existingIds.has(`phone_${String(idx).padStart(2, "0")}`)) {
+      idx += 1;
+    }
     const id = `phone_${String(idx).padStart(2, "0")}`;
     // 2x4 matrix layout matching prototype.jpg (72x160mm + 15mm gap)
     const col = (idx - 1) % 4;

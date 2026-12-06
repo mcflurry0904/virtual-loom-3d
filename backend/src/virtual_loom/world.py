@@ -165,6 +165,13 @@ class WorldState:
         elif req.pose is not None or req.physical_size_mm is not None or req.screen_resolution is not None:
             cal = build_calibration_points(pose, size, res)
 
+        if req.pose_drifted is not None:
+            pose_drifted = req.pose_drifted
+        elif req.pose is not None or req.calibration_points is not None:
+            pose_drifted = False
+        else:
+            pose_drifted = slot.pose_drifted
+
         updated = slot.model_copy(
             update={
                 "model_name": req.model_name if req.model_name is not None else slot.model_name,
@@ -175,7 +182,7 @@ class WorldState:
                 "pose": pose,
                 "safe_margin_mm": req.safe_margin_mm if req.safe_margin_mm is not None else slot.safe_margin_mm,
                 "calibration_points": cal,
-                "pose_drifted": req.pose_drifted if req.pose_drifted is not None else False,
+                "pose_drifted": pose_drifted,
                 "mock_mode": req.mock_mode if req.mock_mode is not None else slot.mock_mode,
             }
         )
@@ -206,29 +213,20 @@ class WorldState:
         return updated
 
     def export_phones_yaml(self) -> str:
-        phones_list: list[dict[str, Any]] = []
+        phones_dict: dict[str, Any] = {}
         for slot in self.slots.values():
             cal = build_calibration_points(
                 slot.pose, slot.physical_size_mm, slot.screen_resolution
             )
-            phones_list.append(
-                {
-                    "slot_id": slot.slot_id,
-                    "model_name": slot.model_name,
-                    "physical_size_mm": list(slot.physical_size_mm),
-                    "screen_resolution": list(slot.screen_resolution),
-                    "pose": {
-                        "center_mm": list(slot.pose.center_mm),
-                        "yaw_deg": slot.pose.yaw_deg,
-                    },
-                    "safe_margin_mm": slot.safe_margin_mm,
-                    "calibration_points": {
-                        "pixel": cal.pixel,
-                        "physical_mm": cal.physical_mm,
-                    },
-                }
-            )
-        return yaml.safe_dump({"phones": phones_list}, sort_keys=False, allow_unicode=True)
+            phones_dict[slot.slot_id] = {
+                "screen_resolution": list(slot.screen_resolution),
+                "calibration_points": {
+                    "pixel": cal.pixel,
+                    "physical_mm": cal.physical_mm,
+                },
+                "safe_margin_mm": slot.safe_margin_mm,
+            }
+        return yaml.safe_dump({"phones": phones_dict}, sort_keys=False, allow_unicode=True)
 
     def get_power_summary(self) -> PowerSummary:
         return PowerSummary(
