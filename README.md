@@ -1,0 +1,70 @@
+# virtual-loom-3d
+
+Loom 硬件工作站的 3D 虚拟替身。它模拟一台 400x400 mm 的 CoreXY 龙门架、Z 轴触控压头、底部手机矩阵托盘和两台相机，用来在没有真机架时联调 `loom-gateway`、`loom-motion`、`weaver` 和 `loom-eval`。
+
+## 定位
+
+在整套系统里，`virtual-loom-3d` 只模拟物理世界本身：
+
+- 接收 `loom-gateway`（内置 `loom-motion`）发来的 GRBL G-code，按真实速度算耗时，驱动 3D 龙门移动。
+- 压头按下时，按手机在 3D 托盘上的实际位置算出屏幕像素 `(u, v)`，把触控事件发给对应的网页假手机或安卓模拟器。
+- 把手机实时画面贴回 3D 屏幕，同时用两台虚拟相机抓图，通过 HTTP / MJPEG 输出给上层视觉模块。
+
+所有动作规划、防撞检查、`trace_id` 追踪和多机柜调度都由 `loom-gateway` 负责，本项目不重复造轮子。
+
+## 默认端口
+
+| 服务 | 默认地址 | 用途 |
+| :--- | :--- | :--- |
+| 后端 HTTP / WS | `http://127.0.0.1:8770` | 对接 `loom-gateway` 的控制代理、直出双相机图像、前端 `/ws/stage` 总线、内置假手机页面 |
+| 虚拟 GRBL TCP | `127.0.0.1:8761` | 供 `pyserial` 通过 `socket://127.0.0.1:8761` 直连 |
+| 前端开发服务器 | `http://127.0.0.1:5173` | Vite + React + Three.js 3D 控制台（代理 `/api` 和 `/ws` 到 `8770`） |
+
+## 快速启动
+
+### 1. 启动后端守护进程
+
+```bash
+cd backend
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+virtual-loom serve --config ../config/virtual_rack.yaml
+```
+
+### 2. 启动前端 3D 界面
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+浏览器打开 `http://127.0.0.1:5173` 即可看到 3D 机架和调试面板。
+
+### 3. 接入 `loom-gateway`
+
+将 `loom-gateway/config/gateway.yaml` 中对应机柜的 `driver` 改为 `virtual`，并确认地址一致：
+
+```yaml
+racks:
+  rack_01:
+    driver: "virtual"
+    virtual:
+      daemon_base_url: "http://127.0.0.1:8770"
+      grbl_socket_url: "socket://127.0.0.1:8761"
+```
+
+## 文档索引
+
+文档按职责拆开，开工或查接口时直接按需翻阅：
+
+- `AGENT.md`：给 CodingAgent（Antigravity / CodeX）看的执行规则和红线。
+- `docs/SPEC.md`：功能范围、明确不做的事、物理真值与网关标定的区别。
+- `docs/ARCHITECTURE.md`：前后端分层、线程与异步模型、目录结构。
+- `docs/PROTOCOL_GATEWAY.md`：对外接口规范（TCP `:8761` GRBL 与 `:8770/api/*`）。
+- `docs/PROTOCOL_INTERNAL.md`：内部总线规范（`/ws/stage`、二进制相机帧、`DeviceAdapter`、假手机协议）。
+- `docs/UI_DESIGN.md`：白底黑字工程风 UI 规范与 Three.js 浅色视口配色。
+- `docs/DEV_PLAN.md`：分阶段开发顺序（Milestone 0 到 Milestone 5）。
+- `docs/TESTING_AND_ACCEPTANCE.md`：自动化测试清单与最终验收项。

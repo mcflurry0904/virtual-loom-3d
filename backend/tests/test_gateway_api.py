@@ -1,0 +1,107 @@
+"""Tests for REST gateway APIs (/api/slots, /api/power, /api/cameras, /api/faults)."""
+
+from __future__ import annotations
+
+import yaml
+from fastapi.testclient import TestClient
+
+from virtual_loom.app import create_app
+from virtual_loom.schemas import (
+    CameraConfig,
+    MachineConfig,
+    SlotConfig,
+    SlotPose,
+    VirtualRackConfig,
+)
+
+
+def _make_client() -> TestClient:
+    rack = VirtualRackConfig(
+        cameras={
+            "sentry": CameraConfig(role="overhead_sentry", resolution=(1280, 720)),
+            "hand": CameraConfig(role="eye_in_hand", resolution=(960, 540)),
+        },
+        slots=[
+            SlotConfig(
+                slot_id="phone_01",
+                pose=SlotPose(center_mm=(56.0, 100.0), yaw_deg=0.0),
+                charging=False,
+            )
+        ],
+    )
+    app = create_app(
+        rack_config=rack,
+        machine_config=MachineConfig(),
+        start_grbl_server=False,
+        start_sim_loop=False,
+    )
+    return TestClient(app)
+
+
+def test_slots_crud_upsert_and_export_yaml() -> None:
+    with _make_client() as client:
+        r = client.get("/api/slots")
+        assert r.status_code == 200
+        assert len(r.json()) == 1
+
+        # PUT upsert new slot
+        r_put = client.put(
+            "/api/slots/phone_02",
+            json={
+                "model_name": "Generic-6.7-inch",
+                "pose": {"center_mm": [146.0, 100.0], "yaw_deg": 5.0},
+            },
+        )
+        assert r_put.status_code == 200
+        assert r_put.json()["slot_id"] == "phone_02"
+
+        # PATCH slot
+        r_patch = client.patch(
+            "/api/slots/phone_02",
+            json={"pose": {"center_mm": [150.0, 105.0], "yaw_deg": 0.0}},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["pose"]["center_mm"] == [150.0, 105.0]
+
+        # Export phones.yaml
+        r_yaml = client.get("/api/slots/export-phones-yaml")
+        assert r_yaml.status_code == 200
+        parsed = yaml.safe_load(r_yaml.text)
+        assert len(parsed["phones"]) == 2
+        assert len(parsed["phones"][0]["calibration_points"]["physical_mm"]) == 4
+
+        # DELETE slot
+        r_del = client.delete("/api/slots/phone_02")
+        assert r_del.status_code == 200
+        assert client.delete("/api/slots/phone_02").status_code == 404
+
+
+def test_power_faults_cameras_and_mock_phone() -> None:
+    with _make_client() as client:
+        r_pow = client.get("/api/power")
+        assert r_pow.status_code == 200
+        assert r_pow.json()["slots"]["phone_01"]["charging"] is False
+
+        r_tog = client.patch("/api/power/phone_01", json={"charging": True})
+        assert r_tog.status_code == 200
+        assert r_tog.json()["charging"] is True
+
+        r_flt = client.post(
+            "/api/faults",
+            json={"grbl_timeout_next": True, "grbl_alarm_after_lines": 5, "touch_drop_rate": 0.2},
+        )
+        assert r_flt.status_code == 200
+        assert client.get("/api/faults").json()["touch_drop_rate"] == 0.2
+
+        r_cam = client.get("/api/cameras")
+        assert r_cam.status_code == 200
+        cams = {c["cam_id"]: c for c in r_cam.json()["cameras"]}
+        assert cams["sentry"]["snapshot_url"].endswith("/api/cameras/sentry/snapshot.jpg")
+
+        r_cfg = client.patch("/api/cameras/sentry/config", json={"glare_enabled": True, "noise_level": 0.15})
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["config"]["glare_enabled"] is True
+
+        r_mock = client.get("/mock-phone/phone_01")
+        assert r_mock.status_code == 200
+        assert "Mock Phone - phone_01" in r_mock.text

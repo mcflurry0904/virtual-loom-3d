@@ -1,0 +1,207 @@
+import * as THREE from "three";
+import { stageSocket } from "../services/stageSocket";
+import type { CameraConfig, GantryState } from "../types/protocol";
+import type { CameraRigHook } from "./LoomStage";
+
+export type PreviewFrameCallback = (camId: "sentry" | "hand", dataUrl: string) => void;
+
+interface CameraStreamState {
+  id: "sentry" | "hand";
+  channelId: 0 | 1;
+  camera: THREE.PerspectiveCamera;
+  target: THREE.WebGLRenderTarget;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  pixelBuf: Uint8Array;
+  config: CameraConfig;
+  lastCaptureMs: number;
+  frameId: number;
+  inFlight: boolean;
+}
+
+export class VirtualCameraRig implements CameraRigHook {
+  private readonly streams: Record<"sentry" | "hand", CameraStreamState>;
+  private onPreview: PreviewFrameCallback | null = null;
+
+  constructor(configs?: Record<string, CameraConfig>) {
+    this.streams = {
+      sentry: this.createStream("sentry", 0, configs?.sentry ?? {
+        role: "overhead_sentry",
+        resolution: [640, 360],
+        fps: 10,
+        fov_deg: 55,
+        position_mm: [200, 200, 460],
+        look_at_mm: [200, 200, 0],
+        glare_enabled: false,
+        noise_level: 0,
+      }),
+      hand: this.createStream("hand", 1, configs?.hand ?? {
+        role: "eye_in_hand",
+        resolution: [480, 270],
+        fps: 15,
+        fov_deg: 60,
+        offset_from_head_mm: [0, -35, 110],
+        glare_enabled: false,
+        noise_level: 0,
+      }),
+    };
+  }
+
+  public setOnPreview(cb: PreviewFrameCallback | null): void {
+    this.onPreview = cb;
+  }
+
+  public updateConfigs(configs: Record<string, CameraConfig>): void {
+    for (const id of ["sentry", "hand"] as const) {
+      const cfg = configs[id];
+      if (!cfg) continue;
+      const s = this.streams[id];
+      s.config = cfg;
+      s.camera.fov = cfg.fov_deg;
+      const [rw, rh] = cfg.resolution;
+      if (s.canvas.width !== rw || s.canvas.height !== rh) {
+        s.target.setSize(rw, rh);
+        s.canvas.width = rw;
+        s.canvas.height = rh;
+        s.pixelBuf = new Uint8Array(rw * rh * 4);
+        s.camera.aspect = rw / Math.max(1, rh);
+      }
+      s.camera.updateProjectionMatrix();
+    }
+  }
+
+  private createStream(
+    id: "sentry" | "hand",
+    channelId: 0 | 1,
+    config: CameraConfig
+  ): CameraStreamState {
+    const [rw, rh] = config.resolution;
+    const camera = new THREE.PerspectiveCamera(config.fov_deg, rw / Math.max(1, rh), 5, 2500);
+    // Critical: prevent gimbal lock and horizontal X mirroring when looking straight down
+    camera.up.set(0, 0, -1);
+
+    const target = new THREE.WebGLRenderTarget(rw, rh, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = rw;
+    canvas.height = rh;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Failed to create 2D canvas for VirtualCameraRig");
+
+    return {
+      id,
+      channelId,
+      camera,
+      target,
+      canvas,
+      ctx,
+      pixelBuf: new Uint8Array(rw * rh * 4),
+      config,
+      lastCaptureMs: 0,
+      frameId: 0,
+      inFlight: false,
+    };
+  }
+
+  public renderTick(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    gantry: GantryState,
+    nowMs: number
+  ): void {
+    for (const id of ["sentry", "hand"] as const) {
+      const s = this.streams[id];
+      const intervalMs = 1000 / Math.max(1, s.config.fps);
+      if (s.inFlight || nowMs - s.lastCaptureMs < intervalMs) continue;
+      s.lastCaptureMs = nowMs;
+      this.captureStream(renderer, scene, gantry, s);
+    }
+  }
+
+  private captureStream(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    gantry: GantryState,
+    s: CameraStreamState
+  ): void {
+    if (s.id === "sentry") {
+      const pos = s.config.position_mm ?? [200, 200, 460];
+      const look = s.config.look_at_mm ?? [200, 200, 0];
+      s.camera.position.set(pos[0], pos[2], pos[1]);
+      s.camera.lookAt(look[0], look[2], look[1]);
+    } else {
+      const off = s.config.offset_from_head_mm ?? [0, -35, 110];
+      s.camera.position.set(gantry.x_mm + off[0], off[2], gantry.y_mm + off[1]);
+      s.camera.lookAt(gantry.x_mm, 0, gantry.y_mm);
+    }
+
+    const prevTarget = renderer.getRenderTarget();
+    renderer.setRenderTarget(s.target);
+    renderer.render(scene, s.camera);
+    const w = s.canvas.width;
+    const h = s.canvas.height;
+    renderer.readRenderTargetPixels(s.target, 0, 0, w, h, s.pixelBuf);
+    renderer.setRenderTarget(prevTarget);
+
+    // Flip Y from WebGL bottom-left to Canvas top-left
+    const imgData = s.ctx.createImageData(w, h);
+    const dst = imgData.data;
+    const rowBytes = w * 4;
+    for (let y = 0; y < h; y++) {
+      const srcOff = (h - 1 - y) * rowBytes;
+      const dstOff = y * rowBytes;
+      dst.set(s.pixelBuf.subarray(srcOff, srcOff + rowBytes), dstOff);
+    }
+
+    // Optional noise
+    if (s.config.noise_level > 0) {
+      const amp = s.config.noise_level * 60;
+      for (let i = 0; i < dst.length; i += 4) {
+        const n = (Math.random() - 0.5) * amp;
+        dst[i] = Math.min(255, Math.max(0, dst[i] + n));
+        dst[i + 1] = Math.min(255, Math.max(0, dst[i + 1] + n));
+        dst[i + 2] = Math.min(255, Math.max(0, dst[i + 2] + n));
+      }
+    }
+    s.ctx.putImageData(imgData, 0, 0);
+
+    // Optional glare highlight
+    if (s.config.glare_enabled) {
+      const grad = s.ctx.createLinearGradient(0, 0, w * 0.7, h * 0.7);
+      grad.addColorStop(0, "rgba(255,255,255,0.45)");
+      grad.addColorStop(0.5, "rgba(255,255,255,0.08)");
+      grad.addColorStop(1, "rgba(255,255,255,0)");
+      s.ctx.fillStyle = grad;
+      s.ctx.fillRect(0, 0, w, h);
+    }
+
+    s.inFlight = true;
+    const frameId = ++s.frameId;
+    const tsMs = Date.now();
+    const flags = gantry.z_down ? 1 : 0;
+
+    s.canvas.toBlob(
+      (blob) => {
+        s.inFlight = false;
+        if (!blob) return;
+        void blob.arrayBuffer().then((buf) => {
+          stageSocket.sendCameraFrame(s.channelId, frameId, tsMs, new Uint8Array(buf), flags);
+        });
+        if (this.onPreview) {
+          const url = URL.createObjectURL(blob);
+          this.onPreview(s.id, url);
+        }
+      },
+      "image/jpeg",
+      0.78
+    );
+  }
+
+  public dispose(): void {
+    this.streams.sentry.target.dispose();
+    this.streams.hand.target.dispose();
+  }
+}

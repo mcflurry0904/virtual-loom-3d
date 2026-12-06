@@ -1,0 +1,80 @@
+"""Tests for geometry transforms and YAML config loading."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from virtual_loom.config import load_virtual_rack_config
+from virtual_loom.geometry import (
+    build_calibration_points,
+    corners_to_pose,
+    pose_to_corners,
+    world_mm_to_pixel,
+)
+from virtual_loom.schemas import SlotPose
+
+
+@pytest.mark.parametrize("yaw_deg", [0.0, 15.0, -30.0, 90.0])
+def test_pose_corners_roundtrip(yaw_deg: float) -> None:
+    center = (120.5, 185.25)
+    width = 72.0
+    height = 160.0
+
+    corners = pose_to_corners(center, yaw_deg, width, height)
+    rec_center, rec_yaw, rec_w, rec_h = corners_to_pose(corners)
+
+    assert abs(rec_center[0] - center[0]) < 1e-4
+    assert abs(rec_center[1] - center[1]) < 1e-4
+    assert abs(rec_yaw - yaw_deg) < 1e-4
+    assert abs(rec_w - width) < 1e-4
+    assert abs(rec_h - height) < 1e-4
+
+
+def test_world_mm_to_pixel_unrotated() -> None:
+    pose = SlotPose(center_mm=(56.0, 100.0), yaw_deg=0.0)
+    size = (72.0, 160.0, 8.2)
+    res = (1080, 2400)
+
+    # Center -> (540, 1200)
+    assert world_mm_to_pixel(pose, size, res, 56.0, 100.0) == (540, 1200)
+    # Top-left corner (56 - 36 = 20, 100 - 80 = 20) -> (0, 0)
+    assert world_mm_to_pixel(pose, size, res, 20.0, 20.0) == (0, 0)
+    # Bottom-right corner (92, 180) -> clamped to (1079, 2399)
+    assert world_mm_to_pixel(pose, size, res, 92.0, 180.0) == (1079, 2399)
+    # Outside bounds -> None
+    assert world_mm_to_pixel(pose, size, res, 19.9, 100.0) is None
+    assert world_mm_to_pixel(pose, size, res, 56.0, 180.1) is None
+
+
+def test_world_mm_to_pixel_rotated_90_and_15() -> None:
+    # 90 deg clockwise: local +X (top-right) points along world +Y (down)
+    pose90 = SlotPose(center_mm=(100.0, 100.0), yaw_deg=90.0)
+    size = (80.0, 160.0, 8.0)
+    res = (800, 1600)
+
+    # World (100, 140) is +40mm in world Y -> local +40mm in X (right edge, middle Y)
+    uv = world_mm_to_pixel(pose90, size, res, 100.0, 140.0)
+    assert uv is not None
+    assert uv[0] == 799
+    assert abs(uv[1] - 800) <= 1
+
+    # 15 deg: check corners map back to expected pixels
+    pose15 = SlotPose(center_mm=(150.0, 150.0), yaw_deg=15.0)
+    cal = build_calibration_points(pose15, size, res)
+    tl = cal.physical_mm[0]
+    br = cal.physical_mm[2]
+    assert world_mm_to_pixel(pose15, size, res, tl[0], tl[1]) == (0, 0)
+    assert world_mm_to_pixel(pose15, size, res, br[0], br[1]) == (799, 1599)
+
+
+def test_load_virtual_rack_config() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    rack_path = repo_root / "config" / "virtual_rack.yaml"
+    rack_cfg, machine_cfg = load_virtual_rack_config(rack_path)
+
+    assert rack_cfg.server.http_port == 8770
+    assert rack_cfg.server.grbl_tcp_port == 8761
+    assert machine_cfg.machine.work_area_mm.x_max == 400.0
+    assert len(rack_cfg.slots) >= 2

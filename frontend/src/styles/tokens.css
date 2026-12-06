@@ -1,0 +1,25 @@
+:root {
+  --bg-page: #FFFFFF;
+  --bg-subtle: #F7F8FA;
+  --bg-viewport: #F3F4F6;
+  --border-default: #E5E7EB;
+  --border-strong: #D1D5DB;
+
+  --text-primary: #111827;
+  --text-secondary: #6B7280;
+  --text-muted: #9CA3AF;
+
+  --accent-blue: #2563EB;
+  --accent-blue-hover: #1D4ED8;
+  --accent-blue-soft: #EFF6FF;
+
+  --status-green: #16A34A;
+  --status-green-soft: #F0FDF4;
+  --status-red: #DC2626;
+  --status-red-soft: #FEF2F2;
+  --status-amber: #D97706;
+  --status-amber-soft: #FFFBEB;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Consolas, monospace;
+}

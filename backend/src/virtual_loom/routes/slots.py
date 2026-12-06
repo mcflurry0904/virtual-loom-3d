@@ -1,0 +1,97 @@
+"""REST routes for slot management and phones.yaml export."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request, Response
+
+from virtual_loom.adapters import DeviceAdapterManager
+from virtual_loom.schemas import (
+    SlotCreateRequest,
+    SlotPatchRequest,
+    SlotState,
+    SlotUpsertRequest,
+)
+from virtual_loom.stage_bus import StageBus
+from virtual_loom.world import WorldState
+
+router = APIRouter(prefix="/api/slots", tags=["slots"])
+
+
+def _get_world(request: Request) -> WorldState:
+    return request.app.state.world  # type: ignore[no-any-return]
+
+
+def _get_adapters(request: Request) -> DeviceAdapterManager:
+    return request.app.state.adapters  # type: ignore[no-any-return]
+
+
+def _get_bus(request: Request) -> StageBus:
+    return request.app.state.stage_bus  # type: ignore[no-any-return]
+
+
+async def _broadcast_slots(request: Request, world: WorldState) -> None:
+    bus = _get_bus(request)
+    await bus.broadcast_json(
+        {"type": "slots_updated", "slots": [s.model_dump() for s in world.list_slots()]}
+    )
+
+
+@router.get("", response_model=list[SlotState])
+async def list_slots(request: Request) -> list[SlotState]:
+    return _get_world(request).list_slots()
+
+
+@router.get("/export-phones-yaml")
+async def export_phones_yaml(request: Request) -> Response:
+    yaml_text = _get_world(request).export_phones_yaml()
+    return Response(content=yaml_text, media_type="text/yaml")
+
+
+@router.post("", response_model=SlotState, status_code=201)
+async def create_slot(request: Request, payload: SlotCreateRequest) -> SlotState:
+    world = _get_world(request)
+    try:
+        slot = world.create_slot(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await _get_adapters(request).ensure_slot(slot)
+    await _broadcast_slots(request, world)
+    return slot
+
+
+@router.put("/{slot_id}", response_model=SlotState)
+async def upsert_slot(
+    request: Request, slot_id: str, payload: SlotUpsertRequest
+) -> SlotState:
+    world = _get_world(request)
+    try:
+        slot = world.upsert_slot(slot_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await _get_adapters(request).ensure_slot(slot)
+    await _broadcast_slots(request, world)
+    return slot
+
+
+@router.patch("/{slot_id}", response_model=SlotState)
+async def patch_slot(
+    request: Request, slot_id: str, payload: SlotPatchRequest
+) -> SlotState:
+    world = _get_world(request)
+    try:
+        slot = world.patch_slot(slot_id, payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found") from exc
+    await _get_adapters(request).ensure_slot(slot)
+    await _broadcast_slots(request, world)
+    return slot
+
+
+@router.delete("/{slot_id}")
+async def delete_slot(request: Request, slot_id: str) -> dict[str, str]:
+    world = _get_world(request)
+    if not world.delete_slot(slot_id):
+        raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found")
+    await _get_adapters(request).remove_slot(slot_id)
+    await _broadcast_slots(request, world)
+    return {"status": "deleted", "slot_id": slot_id}

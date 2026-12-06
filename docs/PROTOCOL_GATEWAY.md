@@ -1,0 +1,183 @@
+# 对外接口规范 (PROTOCOL_GATEWAY)
+
+本文件定义 `virtual-loom-3d` 面向 `loom-gateway`（南向 `VirtualRackDriver`）与上层视觉模块（数据面直连）暴露的全部接口。字段和路径必须与 `loom-gateway` 的 `DRIVER_CONTRACT.md` 保持一致。
+
+---
+
+## 1. 虚拟 GRBL 运动协议（TCP `127.0.0.1:8761`）
+
+### 1.1 连接与握手
+- `loom-motion` 的 `GrblSerialTransport` 使用 `pyserial.serial_for_url("socket://127.0.0.1:8761")` 连接。
+- TCP 连接建立后，服务端主动发送欢迎语：
+  ```text
+  Grbl 1.1h ['$' for help]\r\n
+  ```
+- 收到空行（`\r\n` 或 `\n`）时回复 `ok\r\n`（连续两行唤醒时正常清空不报错）。
+
+### 1.2 支持的指令与耗时行为
+每行文本指令以 `\n` 或 `\r\n` 结尾，忽略首尾空白与括号注释 `(...)` / 分号注释 `;...`：
+
+| 指令 | 含义 | 物理仿真行为 | 正常响应 |
+| :--- | :--- | :--- | :--- |
+| `G21` / `G90` | 毫米单位 / 绝对坐标 | 校验模式并确认 | `ok\r\n` |
+| `G0 X<x> Y<y>` | 高速空移 | 按 `machine.yaml` 的 `rapid_travel` 速度 60Hz 插补移动 | 到位后回 `ok\r\n` |
+| `G1 X<x> Y<y> [F<f>]` | 进给移动 | 按指定 `F`（未给则复用上次 `F`）60Hz 插补移动 | 到位后回 `ok\r\n` |
+| `G4 P<sec>` | 延时（单位：秒） | `P0` 表示等待当前插补清空；`P>0` 真实等待 `sec / time_scale` 秒 | 完成后回 `ok\r\n` |
+| `M3 S<val>` / `M8` | Z 轴下压 | 当指令匹配 `z_actuator.down_command`（或 `M3 S>0`）时，置 `z_down = True` | `ok\r\n` |
+| `M5` / `M9` | Z 轴抬起 | 置 `z_down = False`（立即触发当前触控 `up`） | `ok\r\n` |
+| `$H` | 虚拟回零 | 抬起 Z 轴并移动回 `home_position_mm` | `ok\r\n` |
+| `$X` | 解锁报警 | 清除内部 `Alarm` 状态 | `ok\r\n` |
+| 不支持的指令 | 未知 G-code | 不执行运动 | `error:20\r\n` |
+
+### 1.3 实时控制字符（无换行、立即生效）
+在字节流中一经发现立刻处理，不等待当前运动结束：
+- `!`（Feed Hold）：立即冻结当前插补，状态切为 `Hold`。
+- `~`（Cycle Start）：解除 `Hold`，恢复插补。
+- `\x18`（Soft Reset）：立刻中止当前所有运动和延时、强制 `z_down = False`、清除未执行缓冲、重发 `Grbl 1.1h ['$' for help]\r\n`。
+- `?`（Status Report）：立即返回实时状态行，例如：
+  ```text
+  <Idle|MPos:56.000,100.000,0.000|FS:0,0>\r\n
+  ```
+  当 `z_down == True` 时 Z 坐标上报 `-5.000`，抬起时上报 `0.000`。
+
+### 1.4 故障注入行为
+- 若 `grbl_timeout_next == True`：收到下一条普通指令后消费该标记并故意不回复 `ok`（用于触发上层超时与急停）。
+- 若 `grbl_alarm_after_lines` 设为正整数 `N`：计数到第 `N` 条指令时中止执行，置 `z_down = False`，进入 `Alarm` 状态并返回 `ALARM:1\r\n`；之后除 `$X` 和 `\x18` 外的指令均返回 `error:9\r\n`。
+
+---
+
+## 2. 槽位管理协议（`:8770/api/slots`）
+
+为了同时兼容 `loom-gateway` 的 4 点标定格式和 3D 场景的几何位姿，槽位对象同时携带两套坐标，后端负责自动换算。
+
+### 2.1 接口清单
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/slots` | 返回当前所有槽位列表 |
+| `POST /api/slots` | 新增或覆盖槽位（同 `slot_id` 时返回 409 或按 `upsert` 语义更新，建议 `PUT/PATCH` 更新、`POST` 新增；为兼容 `SlotRegistryDriver.upsert_slot`，`PUT /api/slots/{slot_id}` 必须支持存在则更新、不存在则创建） |
+| `PATCH /api/slots/{slot_id}` | 局部更新槽位尺寸、位姿、标定点或适配器 |
+| `DELETE /api/slots/{slot_id}` | 删除槽位（不存在返回 404） |
+| `GET /api/slots/export-phones-yaml` | 导出纯文本 `text/yaml`，格式与 `loom-motion` 的 `config/phones.yaml` 100% 兼容 |
+
+### 2.2 槽位数据结构与几何换算规则
+```json
+{
+  "slot_id": "phone_01",
+  "model_name": "Generic-6.7-inch",
+  "adapter_type": "web_mock",
+  "adapter_target": "internal://mock-phone/phone_01",
+  "physical_size_mm": [72.0, 160.0, 8.2],
+  "screen_resolution": [1080, 2400],
+  "pose": {
+    "center_mm": [56.0, 100.0],
+    "yaw_deg": 0.0
+  },
+  "safe_margin_mm": 2.0,
+  "calibration_points": {
+    "pixel": [[0, 0], [1080, 0], [1080, 2400], [0, 2400]],
+    "physical_mm": [[20.0, 20.0], [92.0, 20.0], [92.0, 180.0], [20.0, 180.0]]
+  },
+  "pose_drifted": false
+}
+```
+
+**坐标系约定（必须前后端统一）**：
+- 工作台物理坐标：原点 `(0, 0)` 在左上角（与 `loom-motion` 默认 `phones.yaml` 一致），`+X` 向右，`+Y` 向下（对应屏幕 `v` 增大的方向）。
+- 3D 视口映射：Three.js 中 `X_3d = x_mm`，`Z_3d = y_mm`，`Y_3d = 高度`（桌面为 `0`，向上为正）。这样俯视图直接和物理坐标系重合，不需要做镜像翻转。
+- 四个角点顺序严格为：`[左上(0,0), 右上(W,0), 右下(W,H), 左下(0,H)]`。
+- **从 `pose` 算 `calibration_points.physical_mm`**：以 `center_mm` 为中心，宽 `w = physical_size_mm[0]`、高 `h = physical_size_mm[1]`，绕中心旋转 `yaw_deg`（顺时针为正）得到 4 个角点。
+- **从 `calibration_points.physical_mm` 反算 `pose`**：当网关只传 4 个角点时，取 4 点质心作为 `center_mm`，顶边向量 `(p1 - p0)` 算宽和 `yaw_deg`，左边向量 `(p3 - p0)` 算高。
+- `pose_drifted`：用户只在 3D 界面里鼠标拖歪手机时，该字段变为 `true`（仅改物理真值）；当外部重新下发标定或在 UI 点击“标记已对齐”后归零。
+
+---
+
+## 3. 电源与散热协议（`:8770/api/power`）
+
+| 方法与路径 | 请求 / 响应 |
+| :--- | :--- |
+| `GET /api/power` | 返回所有槽位的电源与温度字典及全局风扇转速 |
+| `PATCH /api/power/{slot_id}` | 请求体 `{"charging": true}`，返回更新后的单槽位电源状态 |
+
+`GET /api/power` 响应示例：
+```json
+{
+  "fan_rpm": 1800,
+  "ambient_temp_c": 26.0,
+  "slots": {
+    "phone_01": {
+      "slot_id": "phone_01",
+      "charging": false,
+      "battery_pct": 77.6,
+      "temp_c": 31.2
+    },
+    "phone_02": {
+      "slot_id": "phone_02",
+      "charging": true,
+      "battery_pct": 64.3,
+      "temp_c": 34.5
+    }
+  }
+}
+```
+
+---
+
+## 4. 双虚拟相机协议（`:8770/api/cameras`）
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/cameras` | 返回相机信令列表（供 `loom-gateway` 的 `CameraProvider` 原样返回） |
+| `GET /api/cameras/{cam_id}/snapshot.jpg` | 返回最新单帧 JPEG（`cam_id` 为 `sentry` 或 `hand`）。尚未收到任何前端帧时返回一张白底占位提示 JPEG（避免上层崩溃）并附带 `X-Loom-Frame-Placeholder: 1` |
+| `GET /api/cameras/{cam_id}/stream.mjpg` | 标准 `multipart/x-mixed-replace; boundary=frame` MJPEG 视频流，OpenCV `cv2.VideoCapture` 可直接打开 |
+| `PATCH /api/cameras/{cam_id}/config` | 动态修改 `resolution`、`fps`、`fov_deg`、`glare_enabled`、`noise_level`，并通过 `/ws/stage` 通知前端 Three.js 相机生效 |
+
+`GET /api/cameras` 响应示例：
+```json
+{
+  "cameras": [
+    {
+      "cam_id": "sentry",
+      "role": "overhead_sentry",
+      "resolution": [1280, 720],
+      "snapshot_url": "http://127.0.0.1:8770/api/cameras/sentry/snapshot.jpg",
+      "mjpeg_url": "http://127.0.0.1:8770/api/cameras/sentry/stream.mjpg"
+    },
+    {
+      "cam_id": "hand",
+      "role": "eye_in_hand",
+      "resolution": [960, 540],
+      "snapshot_url": "http://127.0.0.1:8770/api/cameras/hand/snapshot.jpg",
+      "mjpeg_url": "http://127.0.0.1:8770/api/cameras/hand/stream.mjpg"
+    }
+  ]
+}
+```
+
+`snapshot.jpg` 必带响应头：
+```http
+Content-Type: image/jpeg
+Cache-Control: no-store
+X-Loom-Frame-Id: 4082
+X-Loom-Timestamp-Ms: 1765012345678
+X-Loom-Gantry-Pos: 56.120,102.450,0
+```
+（`X-Loom-Gantry-Pos` 为 `x_mm,y_mm,z_down_int`，`0` 表示抬起，`1` 表示下压。）
+
+---
+
+## 5. 故障注入协议（`:8770/api/faults`）
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/faults` | 查看当前故障注入开关状态 |
+| `POST /api/faults` | 更新故障开关配置（兼容 `loom-gateway` 的 `FaultDriver.configure_faults`） |
+
+请求与响应体格式：
+```json
+{
+  "grbl_timeout_next": false,
+  "grbl_alarm_after_lines": null,
+  "touch_drop_rate": 0.0
+}
+```
+- `touch_drop_rate` 范围 `[0.0, 1.0]`，用于模拟硅胶头断触。

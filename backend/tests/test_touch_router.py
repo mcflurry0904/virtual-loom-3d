@@ -1,0 +1,75 @@
+"""Tests for TouchRouter paired down/move/up and rotated slot hit detection."""
+
+from __future__ import annotations
+
+import random
+
+from virtual_loom.adapters import DeviceAdapterManager
+from virtual_loom.adapters.web_mock import WebMockAdapter
+from virtual_loom.schemas import (
+    MachineConfig,
+    SlotConfig,
+    SlotPose,
+    VirtualRackConfig,
+)
+from virtual_loom.touch_router import TouchRouter
+from virtual_loom.world import WorldState
+
+
+def _make_world_with_slot(yaw_deg: float = 0.0) -> tuple[WorldState, DeviceAdapterManager]:
+    rack = VirtualRackConfig(
+        slots=[
+            SlotConfig(
+                slot_id="phone_01",
+                pose=SlotPose(center_mm=(100.0, 100.0), yaw_deg=yaw_deg),
+                physical_size_mm=(80.0, 160.0, 8.0),
+                screen_resolution=(800, 1600),
+            )
+        ]
+    )
+    world = WorldState(rack, MachineConfig())
+    adapters = DeviceAdapterManager()
+    return world, adapters
+
+
+async def test_touch_router_down_move_up_and_boundary_exit() -> None:
+    world, adapters = _make_world_with_slot(yaw_deg=0.0)
+    await adapters.start_all(world.list_slots())
+    router = TouchRouter(world, adapters)
+    mock = adapters.get("phone_01")
+    assert isinstance(mock, WebMockAdapter)
+
+    # Press at center -> down
+    slot_id, uv = await router.update(100.0, 100.0, True)
+    assert slot_id == "phone_01"
+    assert uv == (400, 800)
+
+    # Move inside screen -> move
+    await router.update(110.0, 110.0, True)
+    # Move outside screen -> immediate up (no sticky touch)
+    slot_id2, uv2 = await router.update(200.0, 200.0, True)
+    assert slot_id2 is None
+    assert uv2 is None
+
+    actions = [ev[0] for ev in mock.events]
+    assert actions == ["down", "move", "up"]
+
+
+async def test_touch_router_rotated_15_deg_and_drop_rate() -> None:
+    world, adapters = _make_world_with_slot(yaw_deg=15.0)
+    await adapters.start_all(world.list_slots())
+    router = TouchRouter(world, adapters, rng=random.Random(42))
+    mock = adapters.get("phone_01")
+    assert isinstance(mock, WebMockAdapter)
+
+    slot_id, uv = await router.update(100.0, 100.0, True)
+    assert slot_id == "phone_01"
+    assert uv == (400, 800)
+    await router.update(100.0, 100.0, False)
+    assert [ev[0] for ev in mock.events] == ["down", "up"]
+
+    # touch_drop_rate = 1.0 drops events
+    mock.events.clear()
+    world.faults.touch_drop_rate = 1.0
+    await router.update(100.0, 100.0, True)
+    assert mock.events == []

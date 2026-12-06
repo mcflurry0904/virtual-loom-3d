@@ -1,0 +1,153 @@
+# 架构设计 (ARCHITECTURE)
+
+## 1. 上下游关系
+
+```text
+             [weaver / loom-eval]
+               │              ▲
+ (REST 控制 + WS 事件)    (数据面直连: MJPEG / Snapshot)
+               ▼              │
+      ┌─────────────────┐     │
+      │  loom-gateway   │     │
+      │   (端口 8760)    │     │
+      │ 内置 loom-motion │     │
+      └────────┬────────┘     │
+               │ (VirtualRackDriver)
+       ┌───────┴──────────────────────┐
+       ▼ (GRBL TCP: 8761)             ▼ (REST 代理: 8770)
+┌──────────────────────────────────────────────────────────┐
+│                virtual-loom-3d (端口 8770 / 8761)          │
+│                                                          │
+│  [Python 守护进程: backend/]                              │
+│  • GrblTcpServer (:8761)  -> 解析 G-code + 60Hz 插补引擎  │
+│  • WorldState             -> 槽位真值 / 电源温度 / 故障开关│
+│  • TouchRouter            -> 压头 (X,Y,Z) -> 槽位像素 (u,v)│
+│  • CameraHub              -> 缓存抓帧，直出 JPEG / MJPEG  │
+│  • DeviceAdapterManager   -> WebMock / AndroidEmulator   │
+│                     ▲                                    │
+│                     │ WebSocket /ws/stage (JSON + Binary)│
+│                     ▼                                    │
+│  [浏览器 3D 舞台: frontend/]                              │
+│  • Three.js 场景引擎 (原生 TS 类，浅灰白棚，60Hz 渲染)     │
+│  • 双虚拟相机离屏抓帧 (WebGLRenderTarget -> JPEG 回传)     │
+│  • React 白底工程风调试面板 (槽位 / 日志 / 电源 / 故障)    │
+└──────────────────────────────────────────────────────────┘
+```
+
+## 2. 后端并发与时钟模型
+
+后端全部运行在单个 `asyncio` 事件循环（`uvicorn` + `FastAPI`）中，避免多线程锁竞争：
+
+1. **虚拟 GRBL TCP 服务（`grbl_server.py`）**：
+   - 使用 `asyncio.start_server` 监听 `127.0.0.1:8761`。
+   - 同一时间只允许一个主控制端连接（新连接接入时踢掉旧僵死连接或按配置拒绝）。
+   - 逐字节/按行读取输入流：检测到实时字节 `!`、`~`、`\x18`、`?` 时不进命令队列，直接触发回调；普通 G-code 进指令执行协程。
+2. **60Hz 仿真主循环（`sim_engine.py`）**：
+   - 负责根据当前正在执行的段（`G0`/`G1`/`G4`）推进龙门坐标 `(x_mm, y_mm)` 和 `z_down`。
+   - 每个 tick 驱动 `TouchRouter` 判断触控穿透，并向所有 `/ws/stage` 客户端广播 `state_tick`。
+   - 每 60 个 tick（1Hz）驱动 `PowerThermalSim` 更新电量、温度与风扇转速，广播 `power_tick`。
+3. **无阻塞相机缓存（`camera_hub.py`）**：
+   - 收到前端通过 `/ws/stage` 发来的二进制 JPEG 帧后，更新内存里的 `latest_frame` 和 `asyncio.Condition`。
+   - `/api/cameras/{cam_id}/snapshot.jpg` 直接读最新缓存；`stream.mjpg` 等待新帧通知并按客户端消费速度推送，慢客户端自动丢中间帧，不反压主循环。
+
+## 3. 前端分层设计
+
+前端强行把 **3D 渲染层** 和 **React UI 层** 切开：
+
+- **`src/scene/`（纯原生 Three.js，零 React 依赖）**：
+  - `LoomStage.ts`：管理 `WebGLRenderer`、主视口 `OrbitControls`、灯光、刻度网格、60Hz 渲染循环与拖拽交互（`TransformControls` 或自定义平面射线拖拽）。
+  - `GantryBuilder.ts`：根据 `machine.yaml` 参数生成 2020 铝型材外框、Y 轴横梁、X 轴滑块、Z 轴压头与运动尾迹线。
+  - `PhoneSlotMesh.ts`：生成单台手机的机身、屏幕网格、边框高亮和视频/画布贴图（`CanvasTexture`）。
+  - `VirtualCameraRig.ts`：管理 `sentry` 和 `hand` 两台离屏渲染相机，按配置 FPS 渲染到离屏目标、压缩为 JPEG 并经 WebSocket 发回后端。
+- **`src/components/`（极简白底 React 面板）**：
+  - `TopBar.tsx`：高度 44px，显示连接态、龙门坐标（节流展示）、相机预览开关。
+  - `StageViewport.tsx`：只负责挂载一个 `<div ref>` 容器，把 `LoomStage` 实例化进去，并提供角落的视角切换按钮。
+  - `RightSidebar.tsx`：340px 宽，4 个 Tab（槽位管理、实时日志、电源散热、故障注入）。
+  - `CameraPreviewDock.tsx`：可选展开的双相机实时缩略图小窗。
+- **`src/services/stageSocket.ts`**：封装 `/ws/stage` 的断线重连、JSON 收发与二进制相机帧打包发送。
+
+## 4. 仓库目录蓝图
+
+```text
+virtual-loom-3d/
+├── README.md
+├── AGENT.md
+├── ANTIGRAVITY_PROMPT.md
+├── .gitignore
+├── config/
+│   ├── virtual_rack.yaml
+│   └── machine.yaml
+├── docs/
+│   ├── SPEC.md
+│   ├── ARCHITECTURE.md
+│   ├── PROTOCOL_GATEWAY.md
+│   ├── PROTOCOL_INTERNAL.md
+│   ├── UI_DESIGN.md
+│   ├── DEV_PLAN.md
+│   └── TESTING_AND_ACCEPTANCE.md
+├── backend/
+│   ├── pyproject.toml
+│   ├── src/virtual_loom/
+│   │   ├── __init__.py
+│   │   ├── config.py             # YAML 加载与校验
+│   │   ├── schemas.py            # Pydantic 数据模型
+│   │   ├── geometry.py           # 槽位 4 角点 <-> (center, yaw, size) 互转与触控反算
+│   │   ├── world.py              # 全局物理真值、电源/温升状态机、故障开关
+│   │   ├── grbl_server.py        # TCP :8761 虚拟 GRBL 解析与 60Hz 插补
+│   │   ├── touch_router.py       # 压头坐标 -> 槽位命中判定与 DOWN/MOVE/UP 状态机
+│   │   ├── camera_hub.py         # 双虚拟相机帧缓存与 MJPEG 分发
+│   │   ├── stage_bus.py          # /ws/stage 广播与二进制帧解析
+│   │   ├── adapters/
+│   │   │   ├── __init__.py
+│   │   │   ├── base.py           # DeviceAdapter Protocol
+│   │   │   ├── web_mock.py       # 内置 HTML Canvas 假手机适配器
+│   │   │   └── android_stub.py   # 安卓模拟器适配器骨架 (scrcpy/gRPC 扩展点)
+│   │   ├── routes/
+│   │   │   ├── __init__.py
+│   │   │   ├── slots.py
+│   │   │   ├── power.py
+│   │   │   ├── cameras.py
+│   │   │   ├── faults.py
+│   │   │   ├── stage_ws.py
+│   │   │   └── mock_phone.py     # 托管假手机 HTML/JS 页面与 /ws/mock-phone/{slot_id}
+│   │   ├── app.py                # FastAPI 应用工厂 + lifespan
+│   │   └── cli.py                # virtual-loom serve / validate-config
+│   └── tests/
+│       ├── __init__.py
+│       ├── test_geometry.py
+│       ├── test_grbl_server.py
+│       ├── test_touch_router.py
+│       ├── test_gateway_api.py
+│       ├── test_camera_hub.py
+│       └── test_web_mock_e2e.py
+└── frontend/
+    ├── package.json
+    ├── tsconfig.json
+    ├── vite.config.ts
+    ├── index.html
+    └── src/
+        ├── main.tsx
+        ├── App.tsx
+        ├── styles/
+        │   └── tokens.css        # 白底黑字设计变量
+        ├── types/
+        │   └── protocol.ts
+        ├── services/
+        │   ├── api.ts
+        │   └── stageSocket.ts
+        ├── scene/
+        │   ├── LoomStage.ts
+        │   ├── GantryBuilder.ts
+        │   ├── PhoneSlotMesh.ts
+        │   └── VirtualCameraRig.ts
+        └── components/
+            ├── TopBar.tsx
+            ├── StageViewport.tsx
+            ├── RightSidebar.tsx
+            ├── CameraPreviewDock.tsx
+            └── tabs/
+                ├── SlotsTab.tsx
+                ├── LogsTab.tsx
+                ├── PowerTab.tsx
+                └── FaultsTab.tsx
+```
