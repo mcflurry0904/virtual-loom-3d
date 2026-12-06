@@ -1,0 +1,137 @@
+server:
+  host: "127.0.0.1"
+  http_port: 8770
+  grbl_tcp_port: 8761
+  log_level: "INFO"
+
+machine_config: "config/machine.yaml"
+
+simulation:
+  tick_hz: 60
+  time_scale: 1.0
+  default_fan_rpm: 1800
+  ambient_temp_c: 26.0
+
+cameras:
+  sentry:
+    role: "overhead_sentry"
+    resolution: [1280, 720]
+    fps: 10
+    fov_deg: 55.0
+    position_mm: [200.0, 200.0, 460.0]
+    look_at_mm: [200.0, 200.0, 0.0]
+    glare_enabled: false
+    noise_level: 0.0
+  hand:
+    role: "eye_in_hand"
+    resolution: [960, 540]
+    fps: 15
+    fov_deg: 60.0
+    offset_from_head_mm: [0.0, -35.0, 110.0]
+    glare_enabled: false
+    noise_level: 0.0
+
+slots:
+  - slot_id: "phone_01"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_01"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [56.0, 100.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 82.0
+    charging: false
+
+  - slot_id: "phone_02"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_02"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [146.0, 100.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 76.0
+    charging: true
+
+  - slot_id: "phone_03"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_03"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [236.0, 100.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 91.0
+    charging: false
+
+  - slot_id: "phone_04"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_04"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [326.0, 100.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 64.0
+    charging: true
+
+  - slot_id: "phone_05"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_05"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [56.0, 280.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 70.0
+    charging: false
+
+  - slot_id: "phone_06"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_06"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [146.0, 280.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 88.0
+    charging: true
+
+  - slot_id: "phone_07"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_07"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [236.0, 280.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 55.0
+    charging: false
+
+  - slot_id: "phone_08"
+    model_name: "Generic-6.7-inch"
+    adapter_type: "web_mock"
+    adapter_target: "internal://mock-phone/phone_08"
+    physical_size_mm: [72.0, 160.0, 8.2]
+    screen_resolution: [1080, 2400]
+    pose:
+      center_mm: [326.0, 280.0]
+      yaw_deg: 0.0
+    safe_margin_mm: 2.0
+    initial_battery_pct: 79.0
+    charging: true

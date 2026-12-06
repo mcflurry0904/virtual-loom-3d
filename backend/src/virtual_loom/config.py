@@ -1,7 +1,8 @@
-"""YAML configuration loading and validation."""
+"""YAML configuration loading, auto-discovery, and validation."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -21,15 +22,91 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     return raw
 
 
+def _find_repo_root() -> Path | None:
+    """Walk up from this module to find the repository root containing config/."""
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "config").is_dir():
+            return parent
+    return None
+
+
+def resolve_rack_config_path(
+    config: Path | None = None,
+    preset: str | None = None,
+) -> Path:
+    """Resolve virtual_rack.yaml path from --config, --preset, env, or default search."""
+    if config is not None and preset is not None:
+        raise ValueError("Cannot specify both --config and --preset")
+
+    if config is not None:
+        resolved = config.expanduser().resolve()
+        if not resolved.exists():
+            raise FileNotFoundError(f"Config file not found: {config}")
+        return resolved
+
+    repo_root = _find_repo_root()
+
+    if preset is not None:
+        name = preset.removesuffix(".yaml")
+        candidates = [
+            Path.cwd() / "config" / "presets" / f"{name}.yaml",
+            Path.cwd().parent / "config" / "presets" / f"{name}.yaml",
+        ]
+        if repo_root is not None:
+            candidates.append(repo_root / "config" / "presets" / f"{name}.yaml")
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate.resolve()
+        searched = ", ".join(str(c) for c in candidates)
+        raise FileNotFoundError(f"Preset '{preset}' not found (searched: {searched})")
+
+    env_cfg = os.environ.get("VIRTUAL_LOOM_CONFIG", "").strip()
+    if env_cfg:
+        resolved_env = Path(env_cfg).expanduser().resolve()
+        if not resolved_env.exists():
+            raise FileNotFoundError(
+                f"VIRTUAL_LOOM_CONFIG file not found: {env_cfg}"
+            )
+        return resolved_env
+
+    default_candidates = [
+        Path.cwd() / "config" / "virtual_rack.yaml",
+        Path.cwd().parent / "config" / "virtual_rack.yaml",
+    ]
+    if repo_root is not None:
+        default_candidates.append(repo_root / "config" / "virtual_rack.yaml")
+    for candidate in default_candidates:
+        if candidate.exists():
+            return candidate.resolve()
+
+    searched = ", ".join(str(c) for c in default_candidates)
+    raise FileNotFoundError(f"Default config virtual_rack.yaml not found (searched: {searched})")
+
+
+def resolve_frontend_dist_dir() -> Path | None:
+    """Locate compiled frontend/dist directory if present."""
+    candidates = [
+        Path.cwd() / "frontend" / "dist",
+        Path.cwd().parent / "frontend" / "dist",
+    ]
+    repo_root = _find_repo_root()
+    if repo_root is not None:
+        candidates.append(repo_root / "frontend" / "dist")
+    for candidate in candidates:
+        if (candidate / "index.html").is_file():
+            return candidate.resolve()
+    return None
+
+
 def _resolve_machine_path(rack_yaml_path: Path, machine_config_ref: str) -> Path:
     ref = Path(machine_config_ref)
     if ref.is_absolute():
         return ref
-    candidates = [
-        rack_yaml_path.parent / ref,
-        rack_yaml_path.parent.parent / ref,
-        Path.cwd() / ref,
-    ]
+    candidates: list[Path] = [parent / ref for parent in rack_yaml_path.parents[:4]]
+    candidates.append(Path.cwd() / ref)
+    repo_root = _find_repo_root()
+    if repo_root is not None:
+        candidates.append(repo_root / ref)
     for candidate in candidates:
         if candidate.exists():
             return candidate.resolve()

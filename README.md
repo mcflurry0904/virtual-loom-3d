@@ -30,18 +30,23 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-virtual-loom serve --config ../config/virtual_rack.yaml
+virtual-loom serve
+# 或一键启动 8 机矩阵预设：
+# virtual-loom serve --preset matrix_8
+# 也可通过 --config /path/to/rack.yaml 或环境变量 VIRTUAL_LOOM_CONFIG 指定配置
 ```
 
 ### 2. 启动前端 3D 界面
+
+如果已构建过前端（`cd frontend && npm run build`），运行 `virtual-loom serve` 后直接打开 **`http://127.0.0.1:8770`** 即可使用。
+
+如需前端热更新开发模式，可另开终端运行（访问 `http://127.0.0.1:5173`）：
 
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
-
-浏览器打开 `http://127.0.0.1:5173` 即可看到 3D 机架和调试面板。
 
 ### 3. 接入 `loom-gateway`
 

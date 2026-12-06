@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import yaml
 from fastapi.testclient import TestClient
 
@@ -138,3 +140,28 @@ def test_power_faults_cameras_and_mock_phone() -> None:
         r_mock = client.get("/mock-phone/phone_01")
         assert r_mock.status_code == 200
         assert "Mock Phone - phone_01" in r_mock.text
+
+
+def test_serves_built_frontend_dist_without_shadowing_apis(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html><body>virtual-loom-ui</body></html>", encoding="utf-8")
+
+    app = create_app(
+        rack_config=VirtualRackConfig(),
+        machine_config=MachineConfig(),
+        start_grbl_server=False,
+        start_sim_loop=False,
+        frontend_dist_dir=dist_dir,
+    )
+    with TestClient(app) as client:
+        r_ui = client.get("/")
+        assert r_ui.status_code == 200
+        assert "virtual-loom-ui" in r_ui.text
+
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "ok"
+
+        r_slots = client.get("/api/slots")
+        assert r_slots.status_code == 200

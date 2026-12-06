@@ -7,13 +7,16 @@ import contextlib
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from virtual_loom.adapters import DeviceAdapterManager
 from virtual_loom.adapters.base import TouchAction
 from virtual_loom.camera_hub import CameraHub
+from virtual_loom.config import resolve_frontend_dist_dir
 from virtual_loom.grbl_server import GrblMotionEngine, GrblTcpServer
 from virtual_loom.routes import (
     cameras_router,
@@ -35,6 +38,7 @@ def create_app(
     machine_config: MachineConfig | None = None,
     start_grbl_server: bool = True,
     start_sim_loop: bool = True,
+    frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create and configure the virtual-loom-3d FastAPI application."""
     rack_cfg = rack_config or VirtualRackConfig()
@@ -145,6 +149,13 @@ def create_app(
             "grbl_port": grbl_server.bound_port,
             "grbl_connected": world.grbl_connected,
         }
+
+    dist_dir = frontend_dist_dir if frontend_dist_dir is not None else resolve_frontend_dist_dir()
+    if dist_dir is not None and (dist_dir / "index.html").is_file():
+        app.state.frontend_dist_dir = dist_dir
+        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="frontend")
+    else:
+        app.state.frontend_dist_dir = None
 
     return app
 

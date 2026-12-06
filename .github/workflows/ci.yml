@@ -32,7 +32,9 @@ jobs:
         run: pytest -v --cov=virtual_loom --cov-report=term-missing
 
       - name: Validate config
-        run: virtual-loom validate-config --config ../config/virtual_rack.yaml
+        run: |
+          virtual-loom validate-config
+          virtual-loom validate-config --preset matrix_8
 
   frontend:
     runs-on: ubuntu-latest

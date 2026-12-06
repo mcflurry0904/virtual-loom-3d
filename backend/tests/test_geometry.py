@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
-from virtual_loom.config import load_virtual_rack_config
+from virtual_loom.cli import app as cli_app
+from virtual_loom.config import load_virtual_rack_config, resolve_rack_config_path
 from virtual_loom.geometry import (
     build_calibration_points,
     corners_to_pose,
@@ -78,3 +80,52 @@ def test_load_virtual_rack_config() -> None:
     assert rack_cfg.server.grbl_tcp_port == 8761
     assert machine_cfg.machine.work_area_mm.x_max == 400.0
     assert len(rack_cfg.slots) >= 2
+
+
+def test_resolve_rack_config_path_and_presets(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    backend_dir = repo_root / "backend"
+    monkeypatch.delenv("VIRTUAL_LOOM_CONFIG", raising=False)
+
+    # Default from repo root
+    monkeypatch.chdir(repo_root)
+    assert resolve_rack_config_path() == (repo_root / "config" / "virtual_rack.yaml").resolve()
+
+    # Default from backend/ subdir
+    monkeypatch.chdir(backend_dir)
+    assert resolve_rack_config_path() == (repo_root / "config" / "virtual_rack.yaml").resolve()
+
+    # Preset matrix_8 from backend/ subdir
+    preset_path = resolve_rack_config_path(preset="matrix_8")
+    assert preset_path == (repo_root / "config" / "presets" / "matrix_8.yaml").resolve()
+    rack_cfg, _ = load_virtual_rack_config(preset_path)
+    assert len(rack_cfg.slots) == 8
+
+    # Env var override
+    monkeypatch.setenv("VIRTUAL_LOOM_CONFIG", str(preset_path))
+    assert resolve_rack_config_path() == preset_path
+
+    # Mutual exclusion
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        resolve_rack_config_path(config=preset_path, preset="matrix_8")
+
+
+def test_cli_validate_config_zero_args_and_preset(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.chdir(repo_root / "backend")
+    monkeypatch.delenv("VIRTUAL_LOOM_CONFIG", raising=False)
+    runner = CliRunner()
+
+    res_default = runner.invoke(cli_app, ["validate-config"])
+    assert res_default.exit_code == 0
+    assert "slots=2" in res_default.stdout
+
+    res_preset = runner.invoke(cli_app, ["validate-config", "--preset", "matrix_8"])
+    assert res_preset.exit_code == 0
+    assert "slots=8" in res_preset.stdout
+
+    res_conflict = runner.invoke(
+        cli_app,
+        ["validate-config", "--config", "../config/virtual_rack.yaml", "--preset", "matrix_8"],
+    )
+    assert res_conflict.exit_code == 2
