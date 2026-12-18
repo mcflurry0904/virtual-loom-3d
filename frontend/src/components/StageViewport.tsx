@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { LoomStage } from "../scene/LoomStage";
+import { LoomStage, type StageView } from "../scene/LoomStage";
 
 interface StageViewportProps {
   onStageReady: (stage: LoomStage) => void;
@@ -34,7 +34,7 @@ export function StageViewport({
   }, [dragEnabled]);
 
   return (
-    <div style={{ position: "relative", flex: 1, height: "100%", background: "var(--bg-viewport)" }}>
+    <div style={{ position: "relative", flex: 1, minWidth: 0, height: "100%", background: "var(--bg-viewport)" }}>
       <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
 
       <div
@@ -45,21 +45,35 @@ export function StageViewport({
           display: "flex",
           alignItems: "center",
           gap: 6,
+          maxWidth: "calc(100% - 24px)",
+          flexWrap: "wrap",
           padding: 6,
           background: "var(--bg-page)",
           border: "1px solid var(--border-default)",
           borderRadius: 6,
         }}
       >
-        <button type="button" className="btn" onClick={() => stageRef.current?.setTopView()}>
+        <button type="button" className="btn" onClick={() => stageRef.current?.setView("top")}>
           俯视
         </button>
-        <button type="button" className="btn" onClick={() => stageRef.current?.setIsometricView()}>
+        <button type="button" className="btn" onClick={() => stageRef.current?.setView("iso")}>
           等轴测
         </button>
-        <button type="button" className="btn" onClick={() => stageRef.current?.resetView()}>
+        <button type="button" className="btn" onClick={() => stageRef.current?.setView("overview")}>
           复位视角
         </button>
+        <select
+          className="btn"
+          aria-label="部件特写"
+          value=""
+          onChange={e => stageRef.current?.setView(e.target.value as StageView)}
+        >
+          <option value="" disabled>部件特写</option>
+          <option value="tool">跟随机头</option>
+          <option value="sentry">哨兵镜头</option>
+          <option value="fans">底部风扇</option>
+          <option value="controller">主控模块</option>
+        </select>
         <button type="button" className="btn" onClick={() => stageRef.current?.clearTrails()}>
           清尾迹
         </button>

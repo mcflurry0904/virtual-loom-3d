@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { stageSocket } from "../services/stageSocket";
 import type { CameraConfig, GantryState } from "../types/protocol";
+import type { CameraMounts } from "./Frame";
 import type { CameraRigHook } from "./LoomStage";
 
 const LINEAR_TO_SRGB_LUT = new Uint8Array(256);
@@ -20,6 +21,7 @@ interface CameraStreamState {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   pixelBuf: Uint8Array;
+  image: ImageData;
   config: CameraConfig;
   lastCaptureMs: number;
   frameId: number;
@@ -30,6 +32,7 @@ export class VirtualCameraRig implements CameraRigHook {
   private readonly streams: Record<"sentry" | "hand", CameraStreamState>;
   private onPreview: PreviewFrameCallback | null = null;
   private previewEnabled = false;
+  private disposed = false;
 
   constructor(configs?: Record<string, CameraConfig>) {
     this.streams = {
@@ -76,6 +79,7 @@ export class VirtualCameraRig implements CameraRigHook {
         s.canvas.width = rw;
         s.canvas.height = rh;
         s.pixelBuf = new Uint8Array(rw * rh * 4);
+        s.image = s.ctx.createImageData(rw, rh);
         s.camera.aspect = rw / Math.max(1, rh);
       }
       s.camera.updateProjectionMatrix();
@@ -111,6 +115,7 @@ export class VirtualCameraRig implements CameraRigHook {
       canvas,
       ctx,
       pixelBuf: new Uint8Array(rw * rh * 4),
+      image: ctx.createImageData(rw, rh),
       config,
       lastCaptureMs: 0,
       frameId: 0,
@@ -122,46 +127,57 @@ export class VirtualCameraRig implements CameraRigHook {
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     gantry: GantryState,
-    nowMs: number
+    nowMs: number,
+    mounts: CameraMounts
   ): void {
     for (const id of ["sentry", "hand"] as const) {
       const s = this.streams[id];
       const intervalMs = 1000 / Math.max(1, s.config.fps);
       if (s.inFlight || nowMs - s.lastCaptureMs < intervalMs) continue;
       s.lastCaptureMs = nowMs;
-      this.captureStream(renderer, scene, gantry, s);
+      s.inFlight = true;
+      void this.captureStream(renderer, scene, gantry, mounts, s)
+        .catch(error => {
+          if (!this.disposed) console.warn("Camera readback failed", error);
+        })
+        .finally(() => { s.inFlight = false; });
     }
   }
 
-  private captureStream(
+  private async captureStream(
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     gantry: GantryState,
+    mounts: CameraMounts,
     s: CameraStreamState
-  ): void {
+  ): Promise<void> {
     if (s.id === "sentry") {
-      const pos = s.config.position_mm ?? [200, 200, 460];
-      const look = s.config.look_at_mm ?? [200, 200, 0];
+      const { position: pos, target: look } = mounts;
       s.camera.position.set(pos[0], pos[2], pos[1]);
       s.camera.lookAt(look[0], look[2], look[1]);
     } else {
-      const off = s.config.offset_from_head_mm ?? [0, -35, 110];
+      const off = mounts.handOffset;
       s.camera.position.set(gantry.x_mm + off[0], off[2], gantry.y_mm + off[1]);
       s.camera.lookAt(gantry.x_mm, 0, gantry.y_mm);
     }
 
+    // Restore the main target immediately. The GPU can finish the copy in
+    // parallel with the other camera and the next interactive frame.
+    const tsMs = Date.now();
+    const w = s.canvas.width, h = s.canvas.height;
+    const { pixelBuf: src, image: imgData, config } = s;
     const prevTarget = renderer.getRenderTarget();
-    renderer.setRenderTarget(s.target);
-    renderer.render(scene, s.camera);
-    const w = s.canvas.width;
-    const h = s.canvas.height;
-    renderer.readRenderTargetPixels(s.target, 0, 0, w, h, s.pixelBuf);
-    renderer.setRenderTarget(prevTarget);
+    try {
+      renderer.setRenderTarget(s.target);
+      renderer.render(scene, s.camera);
+    } finally {
+      renderer.setRenderTarget(prevTarget);
+    }
+    await renderer.readRenderTargetPixelsAsync(s.target, 0, 0, w, h, src);
+    if (this.disposed || s.config !== config) return;
 
-    // Flip Y from WebGL bottom-left to Canvas top-left and apply Linear-to-sRGB LUT
-    const imgData = s.ctx.createImageData(w, h);
+    // Flip Y from WebGL bottom-left to Canvas top-left and apply Linear-to-sRGB LUT.
     const dst = imgData.data;
-    const src = s.pixelBuf;
     const rowBytes = w * 4;
     for (let y = 0; y < h; y++) {
       const srcOff = (h - 1 - y) * rowBytes;
@@ -198,29 +214,18 @@ export class VirtualCameraRig implements CameraRigHook {
       s.ctx.fillRect(0, 0, w, h);
     }
 
-    s.inFlight = true;
-    const frameId = ++s.frameId;
-    const tsMs = Date.now();
-    const flags = gantry.z_down ? 1 : 0;
-
-    s.canvas.toBlob(
-      (blob) => {
-        s.inFlight = false;
-        if (!blob) return;
-        void blob.arrayBuffer().then((buf) => {
-          stageSocket.sendCameraFrame(s.channelId, frameId, tsMs, new Uint8Array(buf), flags);
-        });
-        if (this.previewEnabled && this.onPreview) {
-          const url = URL.createObjectURL(blob);
-          this.onPreview(s.id, url);
-        }
-      },
-      "image/jpeg",
-      0.78
-    );
+    const blob = await new Promise<Blob | null>(resolve => s.canvas.toBlob(resolve, "image/jpeg", 0.88));
+    if (!blob) return;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (this.disposed || s.config !== config) return;
+    stageSocket.sendCameraFrame(s.channelId, ++s.frameId, tsMs, bytes, gantry.z_down ? 1 : 0);
+    if (this.previewEnabled && this.onPreview) {
+      this.onPreview(s.id, URL.createObjectURL(blob));
+    }
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.streams.sentry.target.dispose();
     this.streams.hand.target.dispose();
   }

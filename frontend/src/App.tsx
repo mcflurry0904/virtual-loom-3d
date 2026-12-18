@@ -49,7 +49,6 @@ export function App() {
       cameraDockRef.current?.updatePreview(camId, url);
     });
     rigRef.current = rig;
-    stage.setCameraRig(rig);
     stage.setCallbacks(
       (slotId, centerMm, yawDeg) => {
         stageSocket.sendJson({
@@ -71,16 +70,17 @@ export function App() {
     const unsubConn = stageSocket.onConnection(setWsConnected);
     const unsubMsg = stageSocket.onMessage((msg) => {
       if (msg.type === "state_tick") {
-        stageRef.current?.applyStateTick(msg.gantry);
+        stageRef.current?.applyStateTick(msg.gantry, msg.active_slot);
         topBarRef.current?.updateTick(msg);
       } else if (msg.type === "mock_phone_touch") {
         stageRef.current?.applyMockTouch(msg.slot_id, msg.action, msg.u, msg.v);
       } else if (msg.type === "world_init") {
-        stageRef.current?.setWorkArea(msg.machine.work_area_mm);
+        stageRef.current?.setWorkArea(msg.machine.work_area_mm, msg.cameras);
         stageRef.current?.syncSlots(msg.slots);
         stageRef.current?.applyStateTick(msg.gantry);
         stageRef.current?.setFanRpm(msg.power.fan_rpm);
         rigRef.current?.updateConfigs(msg.cameras);
+        stageRef.current?.setCameraRig(rigRef.current);
         setSlots(msg.slots);
         setCameras(msg.cameras);
         setPower(msg.power);
