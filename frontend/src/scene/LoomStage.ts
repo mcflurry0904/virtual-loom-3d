@@ -1,6 +1,8 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import type { GantryState, SlotState, WorkArea } from "../types/protocol";
+import { cameraMounts, frameDimensions, type CameraMounts } from "./Frame";
+import { Studio } from "./Studio";
+import type { CameraConfig, GantryState, SlotState, WorkArea } from "../types/protocol";
 import { GantryBuilder } from "./GantryBuilder";
 import { PhoneSlotMesh } from "./PhoneSlotMesh";
 
@@ -12,16 +14,25 @@ export interface CameraRigHook {
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     gantry: GantryState,
-    nowMs: number
+    nowMs: number,
+    mounts: CameraMounts
   ): void;
   dispose(): void;
 }
+
+export type StageView = "overview" | "top" | "iso" | "tool" | "controller" | "fans" | "sentry";
 
 export class LoomStage {
   private readonly container: HTMLElement;
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
-  private readonly camera: THREE.PerspectiveCamera;
+  private readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 6000);
+  private readonly studio: Studio;
+  private area: WorkArea = { x_min: 0, x_max: 400, y_min: 0, y_max: 400 };
+  private geometryKey: string;
+  private view: StageView = "overview";
+  private viewWidth = 1;
+  private viewHeight = 1;
   private readonly controls: OrbitControls;
   private readonly resizeObserver: ResizeObserver;
 
@@ -59,8 +70,7 @@ export class LoomStage {
 
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(45, width / height, 1, 4000);
-    this.camera.position.set(200, 420, 560);
+    this.camera.layers.enable(1);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -68,20 +78,19 @@ export class LoomStage {
     container.appendChild(this.renderer.domElement);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.target.set(200, 0, 200);
+    this.controls.minZoom = 0.25;
+    this.controls.maxZoom = 18;
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
     this.controls.update();
 
-    // Soft light-mode studio lighting
-    const hemi = new THREE.HemisphereLight(0xffffff, 0xe5e7eb, 1.1);
-    this.scene.add(hemi);
-    const dir = new THREE.DirectionalLight(0xffffff, 0.7);
-    dir.position.set(250, 500, 300);
-    this.scene.add(dir);
-
-    this.gantryBuilder = new GantryBuilder({ x_min: 0, x_max: 400, y_min: 0, y_max: 400 });
+    this.studio = new Studio(this.renderer, this.scene);
+    this.gantryBuilder = new GantryBuilder(this.area);
+    this.geometryKey = this.modelKey(this.area);
     this.scene.add(this.gantryBuilder.root);
+    this.studio.setArea(this.area);
+    this.renderer.shadowMap.needsUpdate = true;
+    this.setView("overview");
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
@@ -91,7 +100,7 @@ export class LoomStage {
     window.addEventListener("pointermove", this.handlePointerMove);
     window.addEventListener("pointerup", this.handlePointerUp);
 
-    this.animate();
+    this.rafId = requestAnimationFrame(this.animate);
   }
 
   public setCameraRig(rig: CameraRigHook | null): void {
@@ -108,13 +117,27 @@ export class LoomStage {
     this.controls.enabled = !enabled;
   }
 
-  public setWorkArea(wa: WorkArea): void {
+  private modelKey(wa: WorkArea, cameras?: Record<string, CameraConfig>) {
+    return JSON.stringify([wa.x_min, wa.x_max, wa.y_min, wa.y_max, cameraMounts(wa, cameras)]);
+  }
+
+  public setWorkArea(wa: WorkArea, cameras?: Record<string, CameraConfig>): void {
+    const key = this.modelKey(wa, cameras);
+    if (key === this.geometryKey) return;
     this.scene.remove(this.gantryBuilder.root);
-    this.gantryBuilder = new GantryBuilder(wa);
+    this.gantryBuilder.dispose();
+    this.area = wa;
+    this.geometryKey = key;
+    this.gantryBuilder = new GantryBuilder(wa, cameras);
     this.scene.add(this.gantryBuilder.root);
+    this.studio.setArea(wa);
+    this.renderer.shadowMap.needsUpdate = true;
+    this.setView("overview");
   }
 
   public syncSlots(slots: SlotState[]): void {
+    this.gantryBuilder.syncStops(slots);
+    this.renderer.shadowMap.needsUpdate = true;
     const incomingIds = new Set(slots.map((s) => s.slot_id));
     for (const [id, mesh] of this.slotMeshes.entries()) {
       if (!incomingIds.has(id)) {
@@ -141,9 +164,21 @@ export class LoomStage {
     }
   }
 
-  public applyStateTick(gantry: GantryState): void {
+  public applyStateTick(gantry: GantryState, activeSlot?: string | null): void {
+    const dx = gantry.x_mm - this.latestGantry.x_mm;
+    const dz = gantry.y_mm - this.latestGantry.y_mm;
+    if (this.view === "tool") {
+      this.camera.position.x += dx;
+      this.camera.position.z += dz;
+      this.controls.target.x += dx;
+      this.controls.target.z += dz;
+    }
+    if (dx || dz || gantry.z_down !== this.latestGantry.z_down) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.latestGantry = gantry;
-    this.gantryBuilder.updatePose(gantry.x_mm, gantry.y_mm, gantry.z_down);
+    const thickness = activeSlot ? this.slotMeshes.get(activeSlot)?.slot.physical_size_mm[2] : undefined;
+    this.gantryBuilder.updatePose(gantry.x_mm, gantry.y_mm, gantry.z_down, thickness);
   }
 
   public applyMockTouch(slotId: string, action: "down" | "move" | "up", u: number, v: number): void {
@@ -158,29 +193,77 @@ export class LoomStage {
     this.gantryBuilder.clearTrails();
   }
 
-  public setTopView(): void {
-    this.camera.position.set(200, 620, 200.1);
-    this.controls.target.set(200, 0, 200);
+  public setView(view: StageView): void {
+    this.view = view;
+    const { cx, cz, left, right, front, back } = frameDimensions(this.area);
+    const { x_mm, y_mm } = this.latestGantry;
+    const target = new THREE.Vector3(cx, 0, cz);
+    const direction = new THREE.Vector3(0.87, 0.79, 1);
+    const boom = new THREE.Box3().setFromObject(this.gantryBuilder.sentry);
+    // Let the workbed be read like the machine's XY drawing in plan view.
+    this.gantryBuilder.sentry.visible = view !== "top";
+    this.renderer.shadowMap.needsUpdate = true;
+    this.controls.enableDamping = false;
     this.controls.update();
-  }
-
-  public setIsometricView(): void {
-    this.camera.position.set(480, 380, 520);
-    this.controls.target.set(200, 20, 200);
+    this.controls.enableDamping = true;
+    this.camera.zoom = 1;
+    if (view === "tool") {
+      target.set(x_mm, 98, y_mm - 10);
+      direction.set(0.57, 0.33, 1);
+      this.viewWidth = 185;
+      this.viewHeight = 225;
+    } else if (view === "controller") {
+      target.set(right + 35, -47, this.area.y_max - 130);
+      direction.set(1, 0.32, 0.55);
+      this.viewWidth = 235;
+      this.viewHeight = 213;
+    } else if (view === "fans") {
+      target.set(cx, -57, front - 95);
+      direction.set(0.12, -1, 0.55);
+      this.viewWidth = right - left + 50;
+      this.viewHeight = 255;
+    } else if (view === "sentry") {
+      this.gantryBuilder.sentry.getObjectByName("Sentry optics")!.getWorldPosition(target);
+      target.y += 30;
+      direction.set(0.8, -0.58, 1);
+      this.viewWidth = this.viewHeight = 130;
+    } else {
+      if (view === "iso") direction.set(1, 1, 1);
+      if (view === "top") direction.set(0, 1, 0.00001);
+      // Project the motion envelope and the much narrower boom separately.
+      // The fit stays stable as the carriage moves to any corner of the work area.
+      const envelope = [
+        new THREE.Box3(new THREE.Vector3(left - 22, -120, back - 38),
+          new THREE.Vector3(right + 23, 170, front + 12)),
+        new THREE.Box3(new THREE.Vector3(right + 10, -106, this.area.y_max - 220),
+          new THREE.Vector3(right + 62, 13, this.area.y_max - 40)),
+      ];
+      if (view !== "top") envelope.push(boom);
+      const rotation = new THREE.Matrix4().lookAt(direction, new THREE.Vector3(), this.camera.up);
+      const toView = rotation.clone().transpose();
+      const bounds = new THREE.Box3();
+      for (const box of envelope) bounds.union(box.applyMatrix4(toView));
+      this.viewHeight = bounds.max.y - bounds.min.y;
+      this.viewWidth = bounds.max.x - bounds.min.x;
+      bounds.getCenter(target).applyMatrix4(rotation);
+    }
+    this.controls.target.copy(target);
+    this.camera.position.copy(target).addScaledVector(direction.normalize(), 1800);
     this.controls.update();
-  }
-
-  public resetView(): void {
-    this.camera.position.set(200, 420, 560);
-    this.controls.target.set(200, 0, 200);
-    this.controls.update();
+    this.handleResize();
   }
 
   private handleResize(): void {
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+    const bottom = Math.min(44, h * 0.08);
+    const unitsPerPixel = Math.max(this.viewHeight / (h - bottom), this.viewWidth / w) * 1.08;
+    const camera = this.camera;
+    camera.right = 0.5 * w * unitsPerPixel;
+    camera.left = -camera.right;
+    camera.top = 0.5 * (h - bottom) * unitsPerPixel;
+    camera.bottom = camera.top - h * unitsPerPixel;
+    camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
   }
 
@@ -238,6 +321,7 @@ export class LoomStage {
       }
     }
 
+    this.renderer.shadowMap.needsUpdate = true;
     slotMesh.syncSlot({
       ...slotMesh.slot,
       pose: { center_mm: nextCenter, yaw_deg: nextYaw },
@@ -267,13 +351,18 @@ export class LoomStage {
   private animate = (): void => {
     this.rafId = requestAnimationFrame(this.animate);
     const now = performance.now();
-    const dt = Math.min(0.05, (now - this.lastFrameMs) / 1000);
+    const dt = (now - this.lastFrameMs) / 1000;
     this.lastFrameMs = now;
 
     this.gantryBuilder.updateFans(dt);
     this.controls.update();
+    // Restore the boom as soon as the operator orbits out of the overhead view.
+    if (!this.gantryBuilder.sentry.visible && this.controls.getPolarAngle() > 0.1) {
+      this.gantryBuilder.sentry.visible = true;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.renderer.render(this.scene, this.camera);
-    this.cameraRig?.renderTick(this.renderer, this.scene, this.latestGantry, now);
+    this.cameraRig?.renderTick(this.renderer, this.scene, this.latestGantry, now, this.gantryBuilder.mounts);
   };
 
   public dispose(): void {
@@ -286,6 +375,8 @@ export class LoomStage {
     this.cameraRig?.dispose();
     for (const mesh of this.slotMeshes.values()) mesh.dispose();
     this.controls.dispose();
+    this.gantryBuilder.dispose();
+    this.studio.dispose();
     this.renderer.dispose();
     dom.remove();
   }

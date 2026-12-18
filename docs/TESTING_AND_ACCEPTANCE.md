@@ -31,6 +31,7 @@ virtual-loom validate-config --config ../config/virtual_rack.yaml
 ```bash
 cd frontend
 npm run typecheck
+npm test
 npm run build
 ```
 

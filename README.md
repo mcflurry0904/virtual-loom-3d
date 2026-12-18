@@ -48,7 +48,15 @@ npm install
 npm run dev
 ```
 
-### 3. 接入 `loom-gateway`
+### 3. 在视口里检查模型
+
+默认配置装载两台手机。要查看[概念图](assets/prototype.jpg)中的 2×4 阵列，请用 `virtual-loom serve --preset matrix_8` 启动后端。阵列数量、每台手机的尺寸和偏角均来自槽位数据。
+
+- 用鼠标拖动旋转视角，滚轮缩放。在「部件特写」中选择「跟随机头」可以观察压头、弹簧和屏幕落点。还可单独查看哨兵镜头、底部风扇和主控模块。
+- 「俯视」临时隐藏悬臂，方便操作手机。转动视角或点击「复位视角」恢复。勾选「允许拖歪手机」后拖动平移，按住 Shift 拖动旋转。
+- [模型参数和精度边界](docs/UI_DESIGN.md#6-模型参数和精度边界)列出了配置尺寸、概念图估算值和可复查的测试项目。
+
+### 4. 接入 `loom-gateway`
 
 将 `loom-gateway/config/gateway.yaml` 中对应机柜的 `driver` 改为 `virtual`，并确认地址一致：
 
