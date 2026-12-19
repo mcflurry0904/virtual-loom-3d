@@ -7,8 +7,10 @@ import contextlib
 
 from virtual_loom.adapters import DeviceAdapterManager
 from virtual_loom.adapters.web_mock import WebMockAdapter
+from virtual_loom.app import _simulation_loop
 from virtual_loom.grbl_server import GrblMotionEngine, GrblTcpServer
 from virtual_loom.schemas import MachineConfig, SlotConfig, SlotPose, VirtualRackConfig
+from virtual_loom.stage_bus import StageBus
 from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
 
@@ -24,7 +26,7 @@ async def test_web_mock_e2e_tap_and_swipe_over_tcp() -> None:
             )
         ]
     )
-    rack.simulation.time_scale = 30.0
+    rack.simulation.time_scale = 5.0
     world = WorldState(rack, MachineConfig())
     adapters = DeviceAdapterManager()
     await adapters.start_all(world.list_slots())
@@ -33,14 +35,7 @@ async def test_web_mock_e2e_tap_and_swipe_over_tcp() -> None:
     server = GrblTcpServer(engine, host="127.0.0.1", port=0)
     await server.start()
 
-    stop_ev = asyncio.Event()
-
-    async def sim_loop() -> None:
-        while not stop_ev.is_set():
-            await engine.step(1.0 / 60.0)
-            await asyncio.sleep(1.0 / 120.0)
-
-    sim_task = asyncio.create_task(sim_loop())
+    sim_task = asyncio.create_task(_simulation_loop(engine, world, StageBus()))
 
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
@@ -52,8 +47,10 @@ async def test_web_mock_e2e_tap_and_swipe_over_tcp() -> None:
             "G90",
             "G0 X56.0 Y100.0",
             "M3 S1000",
+            "G4 P0.025",
             "G1 X56.0 Y140.0 F6000",
             "M5",
+            "G4 P0.025",
         ]
         for cmd in commands:
             writer.write((cmd + "\n").encode("ascii"))
@@ -74,7 +71,6 @@ async def test_web_mock_e2e_tap_and_swipe_over_tcp() -> None:
         writer.close()
         await writer.wait_closed()
     finally:
-        stop_ev.set()
         sim_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await sim_task

@@ -79,9 +79,11 @@ class TouchRouter:
         return hit_slot_id, hit_uv
 
     async def _release_active(self) -> None:
-        if self.active_slot_id is not None and self.last_uv is not None:
-            adapter = self.adapters.get(self.active_slot_id)
-            if adapter is not None:
-                await adapter.inject_touch("up", self.last_uv[0], self.last_uv[1], 0)
+        # A realtime stop can arrive while an up event is being broadcast.
+        slot_id, uv = self.active_slot_id, self.last_uv
         self.active_slot_id = None
         self.last_uv = None
+        if slot_id is not None and uv is not None:
+            adapter = self.adapters.get(slot_id)
+            if adapter is not None:
+                await adapter.inject_touch("up", uv[0], uv[1], 0)

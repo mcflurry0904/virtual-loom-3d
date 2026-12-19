@@ -28,14 +28,18 @@ def main() -> None:
             "G90",
             "G0 X56.0 Y100.0",
             "M3 S1000",
+            "G4 P0.025",
             "G4 P0.02",
             "M5",
+            "G4 P0.025",
             "G0 X56.0 Y80.0",
             "M3 S1000",
+            "G4 P0.025",
             "G1 X62.0 Y100.0 F9000",
             "G1 X60.0 Y125.0 F9000",
             "G1 X56.0 Y145.0 F9000",
             "M5",
+            "G4 P0.025",
         ]
         for cmd in commands:
             sock.sendall((cmd + "\n").encode("ascii"))

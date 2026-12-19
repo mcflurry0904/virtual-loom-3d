@@ -42,10 +42,10 @@
    - 使用 `asyncio.start_server` 监听 `127.0.0.1:8761`。
    - 同一时间只允许一个主控制端连接（新连接接入时踢掉旧僵死连接或按配置拒绝）。
    - 逐字节/按行读取输入流：检测到实时字节 `!`、`~`、`\x18`、`?` 时不进命令队列，直接触发回调；普通 G-code 进指令执行协程。
-2. **60Hz 仿真主循环（`sim_engine.py`）**：
-   - 负责根据当前正在执行的段（`G0`/`G1`/`G4`）推进龙门坐标 `(x_mm, y_mm)` 和 `z_down`。
-   - 每个 tick 驱动 `TouchRouter` 判断触控穿透，并向所有 `/ws/stage` 客户端广播 `state_tick`。
-   - 每 60 个 tick（1Hz）驱动 `PowerThermalSim` 更新电量、温度与风扇转速，广播 `power_tick`。
+2. **60Hz 仿真主循环（`app.py`、`grbl_server.py`）**：
+   - `G0`、`G1`、`G4` 和电磁铁按 `time.perf_counter()` 实测时间差乘以 `time_scale` 推进。连续移动沿用前一段的截止时间，独立停留从指令开始计时。
+   - 主循环在下一帧、运动段结束或电磁铁到位时唤醒并驱动 `TouchRouter`。Windows 使用线程池等待高精度计时器，所有仿真状态仍由事件循环更新。
+   - `state_tick` 按 `tick_hz` 广播，错过的帧跳过。电量和温度按实际经过时间约每秒更新一次，广播 `power_tick`。
 3. **无阻塞相机缓存（`camera_hub.py`）**：
    - 收到前端通过 `/ws/stage` 发来的二进制 JPEG 帧后，更新内存里的 `latest_frame` 和 `asyncio.Condition`。
    - `/api/cameras/{cam_id}/snapshot.jpg` 直接读最新缓存；`stream.mjpg` 等待新帧通知并按客户端消费速度推送，慢客户端自动丢中间帧，不反压主循环。

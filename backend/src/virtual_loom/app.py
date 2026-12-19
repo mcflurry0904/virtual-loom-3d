@@ -52,19 +52,18 @@ def create_app(
     async def on_touch_event(
         slot_id: str, action: TouchAction, u: int, v: int, pointer_id: int
     ) -> None:
-        payload = {
-            "type": "mock_phone_touch",
-            "slot_id": slot_id,
+        # Timestamp once, before either WebSocket broadcast can suspend.
+        touch = {
+            "ts_ms": time.time() * 1000.0,
             "action": action,
             "u": u,
             "v": v,
             "pointer_id": pointer_id,
         }
-        await stage_bus.broadcast_json(payload)
-        await mock_phone_hub.broadcast(
-            slot_id,
-            {"type": "touch", "action": action, "u": u, "v": v, "pointer_id": pointer_id},
+        await stage_bus.broadcast_json(
+            {"type": "mock_phone_touch", "slot_id": slot_id, **touch}
         )
+        await mock_phone_hub.broadcast(slot_id, {"type": "touch", **touch})
 
     adapters = DeviceAdapterManager(touch_listener=on_touch_event)
     touch_router = TouchRouter(world, adapters)
@@ -165,18 +164,21 @@ async def _simulation_loop(
     world: WorldState,
     stage_bus: StageBus,
 ) -> None:
-    tick_hz = max(1, world.rack_config.simulation.tick_hz)
-    dt = 1.0 / tick_hz
-    tick_count = 0
+    period = 1.0 / max(1, world.rack_config.simulation.tick_hz)
+    next_tick = last_power = time.perf_counter()
     while True:
-        t0 = time.perf_counter()
-        await engine.step(dt)
-        tick_count += 1
-        if tick_count >= tick_hz:
-            tick_count = 0
-            world.step_power_thermal(1.0)
+        await engine.wait_for_step(next_tick)
+        now = time.perf_counter()
+        publish = now >= next_tick
+        if publish:
+            # Keep the original cadence, skipping missed frames after a long stall.
+            next_tick += (1 + int((now - next_tick) / period)) * period
+        await engine.step(publish=publish)
+        if now - last_power >= 1.0:
+            world.step_power_thermal(now - last_power)
+            last_power = now
             await stage_bus.broadcast_json(
                 {"type": "power_tick", **world.get_power_summary().model_dump()}
             )
-        elapsed = time.perf_counter() - t0
-        await asyncio.sleep(max(0.001, dt - elapsed))
+        # Give the GRBL worker a chance to start a queued segment before sleeping.
+        await asyncio.sleep(0)

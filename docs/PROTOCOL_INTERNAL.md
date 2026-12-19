@@ -45,6 +45,19 @@
 }
 ```
 
+#### 触控事件（`mock_phone_touch`）
+同一触控事件在 `/ws/stage` 和 `/ws/mock-phone/{slot_id}` 共用服务端生成的 `ts_ms`（Unix epoch 毫秒，保留小数）。计算速度和接触时长时使用该字段，避免网络合并传输影响采样间隔。两端均支持 `down`、`move` 和 `up`。
+
+```json
+{"type":"mock_phone_touch","slot_id":"phone_01","action":"move","u":542,"v":1210,"pointer_id":0,"ts_ms":1765012345678.125}
+```
+
+独立假手机收到的对应消息为
+
+```json
+{"type":"touch","action":"move","u":542,"v":1210,"pointer_id":0,"ts_ms":1765012345678.125}
+```
+
 #### 低频事件消息
 - `gcode_log`：每执行完一行 G-code 推一条：
   ```json

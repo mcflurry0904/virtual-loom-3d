@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import yaml
@@ -38,6 +39,27 @@ def _make_client() -> TestClient:
         start_sim_loop=False,
     )
     return TestClient(app)
+
+
+def test_touch_websockets_share_server_epoch_timestamp() -> None:
+    with (
+        _make_client() as client,
+        client.websocket_connect("/ws/stage") as stage,
+        client.websocket_connect("/ws/mock-phone/phone_01") as phone,
+    ):
+        assert stage.receive_json()["type"] == "world_init"
+        for action in ("down", "move", "up"):
+            before = time.time() * 1000.0
+            phone.send_json({"type": "pointer", "action": action, "u": 12, "v": 34})
+            touch = phone.receive_json()
+            mirrored = stage.receive_json()
+            assert isinstance(touch["ts_ms"], (int, float))
+            assert before <= touch["ts_ms"] <= time.time() * 1000.0
+            assert touch == {
+                "type": "touch", "action": action, "u": 12, "v": 34,
+                "pointer_id": 0, "ts_ms": touch["ts_ms"],
+            }
+            assert mirrored == {**touch, "type": "mock_phone_touch", "slot_id": "phone_01"}
 
 
 def test_slots_crud_upsert_and_export_yaml() -> None:

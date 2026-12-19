@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 
 from virtual_loom.adapters import DeviceAdapterManager
+from virtual_loom.adapters.base import TouchAction
 from virtual_loom.adapters.web_mock import WebMockAdapter
 from virtual_loom.schemas import (
     MachineConfig,
@@ -53,6 +55,22 @@ async def test_touch_router_down_move_up_and_boundary_exit() -> None:
 
     actions = [ev[0] for ev in mock.events]
     assert actions == ["down", "move", "up"]
+
+
+async def test_stop_during_release_broadcast_does_not_duplicate_up() -> None:
+    world, adapters = _make_world_with_slot()
+    await adapters.start_all(world.list_slots())
+    router = TouchRouter(world, adapters)
+    mock = adapters.get("phone_01")
+    assert isinstance(mock, WebMockAdapter)
+    await router.update(100.0, 100.0, True)
+
+    async def broadcast(slot: str, action: TouchAction, u: int, v: int, pointer: int) -> None:
+        await asyncio.sleep(0)
+
+    mock.add_listener(broadcast)
+    await asyncio.gather(router.update(100, 100, False), router.update(100, 100, False))
+    assert [event[0] for event in mock.events] == ["down", "up"]
 
 
 async def test_touch_router_rotated_15_deg_and_drop_rate() -> None:

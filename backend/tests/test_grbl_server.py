@@ -5,21 +5,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import AsyncIterator
+from statistics import median
 
 import httpx
+import pytest
 
 from virtual_loom.adapters import DeviceAdapterManager
-from virtual_loom.app import create_app
+from virtual_loom.adapters.base import TouchAction
+from virtual_loom.app import _simulation_loop, create_app
 from virtual_loom.grbl_server import GrblMotionEngine, GrblTcpServer
-from virtual_loom.schemas import MachineConfig, VirtualRackConfig
+from virtual_loom.schemas import MachineConfig, SlotConfig, SlotPose, VirtualRackConfig
+from virtual_loom.stage_bus import StageBus
 from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
-
-
-async def _run_sim_loop(engine: GrblMotionEngine, stop_event: asyncio.Event) -> None:
-    while not stop_event.is_set():
-        await engine.step(1.0 / 60.0)
-        await asyncio.sleep(1.0 / 120.0)
 
 
 def _make_engine(time_scale: float = 10.0) -> tuple[WorldState, GrblMotionEngine]:
@@ -33,14 +32,180 @@ def _make_engine(time_scale: float = 10.0) -> tuple[WorldState, GrblMotionEngine
     return world, engine
 
 
-async def test_grbl_handshake_move_and_realtime_status() -> None:
-    world, engine = _make_engine(time_scale=20.0)
+@contextlib.asynccontextmanager
+async def _running_simulation(engine: GrblMotionEngine) -> AsyncIterator[None]:
+    task = asyncio.create_task(_simulation_loop(engine, engine.world, StageBus()))
+    try:
+        async with asyncio.timeout(5.0):
+            yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@contextlib.asynccontextmanager
+async def _running_server(engine: GrblMotionEngine) -> AsyncIterator[GrblTcpServer]:
     server = GrblTcpServer(engine, host="127.0.0.1", port=0)
     await server.start()
-    stop_ev = asyncio.Event()
-    sim_task = asyncio.create_task(_run_sim_loop(engine, stop_ev))
-
     try:
+        async with _running_simulation(engine):
+            yield server
+    finally:
+        await server.stop()
+
+
+@pytest.mark.parametrize("duration", [0.1, 0.3])
+async def test_realtime_dwell_duration(duration: float) -> None:
+    _, engine = _make_engine(time_scale=1.0)
+    samples = []
+    async with _running_simulation(engine):
+        await asyncio.sleep(0.01)  # start between samples
+        for _ in range(3):
+            start = time.perf_counter()
+            assert await engine.execute_line(f"G4 P{duration}") == "ok\r\n"
+            samples.append(time.perf_counter() - start)
+    # Isolate occasional host descheduling from systematic timer drift.
+    assert median(samples) == pytest.approx(duration, abs=0.015), samples
+
+
+async def test_realtime_continuous_short_moves_and_dwell() -> None:
+    world, engine = _make_engine(time_scale=1.0)
+    samples = []
+    async with _running_simulation(engine):
+        for direction in (1, -1, 1):
+            origin = world.gantry.x_mm
+            start = time.perf_counter()
+            await engine.execute_line(f"G0 X{origin + direction * 15}")  # 50 ms
+            for x in range(16, 36):  # 20 segments of 10 ms each
+                await engine.execute_line(f"G1 X{origin + direction * x} F6000")
+            await engine.execute_line("G4 P0.05")
+            samples.append(time.perf_counter() - start)
+            assert world.gantry.x_mm == origin + direction * 35
+    assert median(samples) == pytest.approx(0.300, abs=0.015), samples
+
+
+async def test_quantized_ticks_carry_time_between_moves(monkeypatch: pytest.MonkeyPatch) -> None:
+    world, engine = _make_engine(time_scale=1.0)
+    now = 1000.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    first = asyncio.create_task(engine.execute_line("G1 X2 F6000"))
+    await asyncio.sleep(0)
+    now += 0.03125
+    await engine.step()
+    assert await asyncio.wait_for(first, 1.0) == "ok\r\n"
+    second = asyncio.create_task(engine.execute_line("G1 X10"))
+    await asyncio.sleep(0)
+    now += 0.03125
+    await engine.step()
+    assert world.gantry.x_mm == pytest.approx(6.25)
+    now += 0.038
+    await engine.step()
+    assert await asyncio.wait_for(second, 1.0) == "ok\r\n"
+    assert world.gantry.x_mm == 10.0
+
+
+async def test_tap_contact_excludes_engage_and_release_dwells() -> None:
+    events: list[tuple[TouchAction, float]] = []
+
+    async def record(slot_id: str, action: TouchAction, u: int, v: int, pointer: int) -> None:
+        events.append((action, time.perf_counter()))
+
+    rack = VirtualRackConfig(slots=[SlotConfig(slot_id="phone", pose=SlotPose(center_mm=(0, 0)))])
+    world = WorldState(rack, MachineConfig())
+    adapters = DeviceAdapterManager(touch_listener=record)
+    await adapters.start_all(world.list_slots())
+    engine = GrblMotionEngine(world, TouchRouter(world, adapters))
+    engage, contact = [], []
+    try:
+        async with _running_simulation(engine):
+            for _ in range(3):
+                events.clear()
+                start = time.perf_counter()
+                assert await engine.execute_line("M3 S1000") == "ok\r\n"
+                assert not world.gantry.z_down and not events
+                await engine.execute_line("G4 P0.025")
+                assert world.gantry.z_down
+                await engine.execute_line("G4 P0.100")
+                assert await engine.execute_line("M5") == "ok\r\n"
+                assert world.gantry.z_down  # still retracting
+                await engine.execute_line("G4 P0.025")
+                assert not world.gantry.z_down
+                assert [action for action, _ in events] == ["down", "up"]
+                engage.append(events[0][1] - start)
+                contact.append(events[1][1] - events[0][1])
+    finally:
+        await adapters.stop_all()
+    assert median(engage) == pytest.approx(0.025, abs=0.015), engage
+    assert median(contact) == pytest.approx(0.100, abs=0.015), contact
+
+
+async def test_scaled_actuator_delays_and_emergency_lift() -> None:
+    world, engine = _make_engine(time_scale=2.0)
+    world.machine_config.z_actuator.engage_delay_ms = 40
+    world.machine_config.z_actuator.release_delay_ms = 60
+    await engine.execute_line("M3")
+    await engine.step(0.019)
+    assert not world.gantry.z_down
+    await engine.step(0.002)
+    assert world.gantry.z_down
+    await engine.execute_line("M5")
+    await engine.step(0.029)
+    assert world.gantry.z_down
+    await engine.step(0.002)
+    assert not world.gantry.z_down
+
+    for stop in (engine.feed_hold, engine.soft_reset):
+        await engine.execute_line("M3")
+        await stop()
+        engine.cycle_start()
+        await engine.step(0.1)
+        assert not world.gantry.z_down  # pending engagement was cancelled
+        await engine.execute_line("M3")
+        await engine.step(0.1)
+        assert world.gantry.z_down
+        await stop()
+        assert not world.gantry.z_down
+        engine.cycle_start()
+
+
+async def test_actuator_reversal_and_repeated_commands() -> None:
+    world, engine = _make_engine(time_scale=1.0)
+    await engine.execute_line("M3")
+    await engine.step(0.010)
+    await engine.execute_line("M5")
+    await engine.step(0.030)
+    assert not world.gantry.z_down
+
+    await engine.execute_line("M3")
+    await engine.step(0.020)
+    await engine.execute_line("M3")
+    await engine.step(0.006)
+    assert world.gantry.z_down
+    await engine.execute_line("M5")
+    await engine.soft_reset()
+    assert not world.gantry.z_down
+    await engine.step(0.030)
+    assert not world.gantry.z_down
+
+
+async def test_hold_does_not_count_paused_time_toward_dwell() -> None:
+    world, engine = _make_engine(time_scale=1.0)
+    dwell = asyncio.create_task(engine.execute_line("G4 P0.1"))
+    await asyncio.sleep(0)
+    await engine.step(0.040)
+    await engine.feed_hold()
+    await engine.step(1.0)
+    engine.cycle_start()
+    await engine.step(0.050)
+    assert world.gantry.status == "Run"
+    await engine.step(0.011)
+    assert await asyncio.wait_for(dwell, 1.0) == "ok\r\n"
+
+
+async def test_grbl_handshake_move_and_realtime_status() -> None:
+    world, engine = _make_engine(time_scale=20.0)
+    async with _running_server(engine) as server:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
         banner = await asyncio.wait_for(reader.readline(), timeout=2.0)
         assert b"Grbl 1.1h" in banner
@@ -50,8 +215,9 @@ async def test_grbl_handshake_move_and_realtime_status() -> None:
         assert await asyncio.wait_for(reader.readline(), timeout=2.0) == b"ok\r\n"
         assert await asyncio.wait_for(reader.readline(), timeout=2.0) == b"ok\r\n"
 
-        writer.write(b"M3 S1000\n")
+        writer.write(b"M3 S1000\nG4 P0.025\n")
         await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), timeout=2.0) == b"ok\r\n"
         assert await asyncio.wait_for(reader.readline(), timeout=2.0) == b"ok\r\n"
         assert world.gantry.z_down is True
 
@@ -68,29 +234,19 @@ async def test_grbl_handshake_move_and_realtime_status() -> None:
         assert abs(world.gantry.x_mm - 100.0) < 1e-3
         assert abs(world.gantry.y_mm - 50.0) < 1e-3
 
-        writer.write(b"M5\n")
+        writer.write(b"M5\nG4 P0.025\n")
         await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), timeout=2.0) == b"ok\r\n"
         assert await asyncio.wait_for(reader.readline(), timeout=2.0) == b"ok\r\n"
         assert world.gantry.z_down is False
 
         writer.close()
         await writer.wait_closed()
-    finally:
-        stop_ev.set()
-        sim_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sim_task
-        await server.stop()
 
 
 async def test_grbl_realtime_hold_and_soft_reset_fast() -> None:
     world, engine = _make_engine(time_scale=1.0)
-    server = GrblTcpServer(engine, host="127.0.0.1", port=0)
-    await server.start()
-    stop_ev = asyncio.Event()
-    sim_task = asyncio.create_task(_run_sim_loop(engine, stop_ev))
-
-    try:
+    async with _running_server(engine) as server:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
         await asyncio.wait_for(reader.readline(), timeout=2.0)
 
@@ -117,12 +273,6 @@ async def test_grbl_realtime_hold_and_soft_reset_fast() -> None:
 
         writer.close()
         await writer.wait_closed()
-    finally:
-        stop_ev.set()
-        sim_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sim_task
-        await server.stop()
 
 
 async def test_grbl_fault_injection_timeout_and_alarm() -> None:
@@ -143,9 +293,7 @@ async def test_grbl_fault_injection_timeout_and_alarm() -> None:
 
 async def test_grbl_homing_dwell_coolant_and_unknown() -> None:
     world, engine = _make_engine(time_scale=50.0)
-    stop_ev = asyncio.Event()
-    sim_task = asyncio.create_task(_run_sim_loop(engine, stop_ev))
-    try:
+    async with _running_simulation(engine):
         assert await engine.execute_line("M8") == "ok\r\n"
         assert world.gantry.z_down is True
         assert await engine.execute_line("M9") == "ok\r\n"
@@ -155,21 +303,11 @@ async def test_grbl_homing_dwell_coolant_and_unknown() -> None:
         assert await engine.execute_line("$H") == "ok\r\n"
         assert abs(world.gantry.x_mm) < 1e-3
         assert await engine.execute_line("G999") == "error:20\r\n"
-    finally:
-        stop_ev.set()
-        sim_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sim_task
 
 
 async def test_external_soft_reset_mid_move_keeps_worker_alive() -> None:
     world, engine = _make_engine(time_scale=1.0)
-    server = GrblTcpServer(engine, host="127.0.0.1", port=0)
-    await server.start()
-    stop_ev = asyncio.Event()
-    sim_task = asyncio.create_task(_run_sim_loop(engine, stop_ev))
-
-    try:
+    async with _running_server(engine) as server:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
         await asyncio.wait_for(reader.readline(), timeout=2.0)
 
@@ -208,22 +346,11 @@ async def test_external_soft_reset_mid_move_keeps_worker_alive() -> None:
 
         writer.close()
         await writer.wait_closed()
-    finally:
-        stop_ev.set()
-        sim_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sim_task
-        await server.stop()
 
 
 async def test_tcp_disconnect_mid_move_auto_resets_and_lifts_z() -> None:
     world, engine = _make_engine(time_scale=1.0)
-    server = GrblTcpServer(engine, host="127.0.0.1", port=0)
-    await server.start()
-    stop_ev = asyncio.Event()
-    sim_task = asyncio.create_task(_run_sim_loop(engine, stop_ev))
-
-    try:
+    async with _running_server(engine) as server:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
         await asyncio.wait_for(reader.readline(), timeout=2.0)
 
@@ -258,12 +385,6 @@ async def test_tcp_disconnect_mid_move_auto_resets_and_lifts_z() -> None:
         assert world.grbl_connected is False
         assert world.gantry.z_down is False
         assert world.gantry.status == "Idle"
-    finally:
-        stop_ev.set()
-        sim_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sim_task
-        await server.stop()
 
 
 async def test_fault_line_counter_reset_direct_and_via_api() -> None:

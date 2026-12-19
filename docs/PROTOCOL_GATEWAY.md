@@ -23,15 +23,18 @@
 | `G0 X<x> Y<y>` | 高速空移 | 按 `machine.yaml` 的 `rapid_travel` 速度 60Hz 插补移动 | 到位后回 `ok\r\n` |
 | `G1 X<x> Y<y> [F<f>]` | 进给移动 | 按指定 `F`（未给则复用上次 `F`）60Hz 插补移动 | 到位后回 `ok\r\n` |
 | `G4 P<sec>` | 延时（单位：秒） | `P0` 表示等待当前插补清空；`P>0` 真实等待 `sec / time_scale` 秒 | 完成后回 `ok\r\n` |
-| `M3 S<val>` / `M8` | Z 轴下压 | 当指令匹配 `z_actuator.down_command`（或 `M3 S>0`）时，置 `z_down = True` | `ok\r\n` |
-| `M5` / `M9` | Z 轴抬起 | 置 `z_down = False`（立即触发当前触控 `up`） | `ok\r\n` |
+| `M3 S<val>` | 电磁铁下压 | `S>0` 时经过 `engage_delay_ms` 才置 `z_down = True` 并检测触屏，`S0` 等效于 `M5` | 立即回 `ok\r\n` |
+| `M5` | 电磁铁回弹 | 开始回弹时触发当前触控的 `up`，经过 `release_delay_ms` 才置 `z_down = False` | 立即回 `ok\r\n` |
+| `M8` / `M9` | 兼容下压 / 抬起 | 立即切换 Z 轴和触控状态 | `ok\r\n` |
 | `$H` | 虚拟回零 | 抬起 Z 轴并移动回 `home_position_mm` | `ok\r\n` |
 | `$X` | 解锁报警 | 清除内部 `Alarm` 状态 | `ok\r\n` |
 | 不支持的指令 | 未知 G-code | 不执行运动 | `error:20\r\n` |
 
+电磁铁延时由 `machine.yaml` 的 `z_actuator` 配置，实际等待时间为配置值除以 `time_scale`，与后续指令并行计时。对于 `M3 → G4 吸合 → G4 停留 → M5 → G4 回弹`，接触从吸合到位持续到开始回弹。回弹期间 Z 轴仍上报下压位置，触控已结束。若将 `up` 延后到回弹到位，接触时间会额外增加一个回弹延时。
+
 ### 1.3 实时控制字符（无换行、立即生效）
 在字节流中一经发现立刻处理，不等待当前运动结束：
-- `!`（Feed Hold）：立即冻结当前插补，状态切为 `Hold`。
+- `!`（Feed Hold）：立即冻结当前插补，状态切为 `Hold`，取消待执行的 Z 轴切换并立即抬笔。
 - `~`（Cycle Start）：解除 `Hold`，恢复插补。
 - `\x18`（Soft Reset）：立刻中止当前所有运动和延时、强制 `z_down = False`、清除未执行缓冲、重发 `Grbl 1.1h ['$' for help]\r\n`。
 - `?`（Status Report）：立即返回实时状态行，例如：

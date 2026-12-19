@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import math
 import re
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -28,22 +29,47 @@ class _MotionAbortedError(Exception):
 
 
 @dataclass
-class _MoveSegment:
+class _Move:
     start_x: float
     start_y: float
     end_x: float
     end_y: float
-    duration_sec: float
-    elapsed_sec: float
     feedrate: float
-    done_future: asyncio.Future[None]
 
 
 @dataclass
-class _DwellTask:
+class _Timer:
+    """Simulation seconds remaining, anchored at the command's actual start."""
+
+    remaining_sec: float
+    last: float
+
+    def advance(self, now: float, scale: float, dt_sec: float | None) -> None:
+        self.remaining_sec -= (now - self.last if dt_sec is None else dt_sec) * scale
+        self.last = now
+
+    def deadline(self, scale: float) -> float:
+        return self.last + self.remaining_sec / scale
+
+
+@dataclass
+class _ZTransition(_Timer):
+    down: bool
+
+
+@dataclass
+class _Segment:
+    timer: _Timer
     duration_sec: float
-    elapsed_sec: float
     done_future: asyncio.Future[None]
+    move: _Move | None
+
+
+def _sleep_until(deadline: float) -> None:
+    # Python 3.11+ uses a high-resolution waitable timer for time.sleep on Windows.
+    remaining = deadline - time.perf_counter()
+    if remaining > 0:
+        time.sleep(remaining)
 
 
 class GrblMotionEngine:
@@ -61,8 +87,11 @@ class GrblMotionEngine:
         self.on_tick = on_tick
         self.on_log = on_log
 
-        self._active_move: _MoveSegment | None = None
-        self._active_dwell: _DwellTask | None = None
+        self._segment: _Segment | None = None
+        self._z_timer: _ZTransition | None = None
+        self._previous_move: _Timer | None = None
+        self._wake: asyncio.Future[None] | None = None
+        self._wake_at = 0.0
         self._current_feedrate: float = (
             world.machine_config.machine.feedrate_mm_per_min.swipe_max
         )
@@ -80,79 +109,131 @@ class GrblMotionEngine:
     async def feed_hold(self) -> None:
         """Immediate feed hold (!): freeze interpolation and lift Z."""
         self.world.gantry.status = "Hold"
-        if self.world.gantry.z_down:
-            self.world.gantry.z_down = False
-            await self.touch_router.update(
-                self.world.gantry.x_mm, self.world.gantry.y_mm, False
-            )
+        await self._set_z(False, immediate=True)
 
     def cycle_start(self) -> None:
         """Resume from Hold (~)."""
         if self.world.gantry.status == "Hold":
-            if self._active_move is not None or self._active_dwell is not None:
+            if self._segment is not None:
+                self._segment.timer.last = time.perf_counter()
+                self._reschedule(self._segment.timer)
                 self.world.gantry.status = "Run"
             else:
                 self.world.gantry.status = "Idle"
 
     async def soft_reset(self) -> None:
         """Immediate soft reset (\\x18): abort motion, lift Z, clear alarm."""
-        if self._active_move is not None and not self._active_move.done_future.done():
-            self._active_move.done_future.set_exception(_MotionAbortedError())
-        if self._active_dwell is not None and not self._active_dwell.done_future.done():
-            self._active_dwell.done_future.set_exception(_MotionAbortedError())
-        self._active_move = None
-        self._active_dwell = None
+        if self._segment is not None and not self._segment.done_future.done():
+            self._segment.done_future.set_exception(_MotionAbortedError())
+        self._segment = None
         self._alarm_active = False
         self._line_counter = 0
-        self.world.gantry.z_down = False
         self.world.gantry.feedrate = 0.0
         self.world.gantry.status = "Idle"
-        await self.touch_router.update(
-            self.world.gantry.x_mm, self.world.gantry.y_mm, False
-        )
+        await self._set_z(False, immediate=True)
 
     def reset_line_counter(self) -> None:
         """Reset the fault-injection G-code line counter."""
         self._line_counter = 0
 
-    async def step(self, dt_sec: float) -> None:
-        """Advance interpolation by one simulation tick."""
-        time_scale = self.world.rack_config.simulation.time_scale
-        scaled_dt = dt_sec * time_scale
+    async def _set_z(self, down: bool, *, immediate: bool = False) -> None:
+        """Start a mechanical transition without blocking the following G4."""
+        g = self.world.gantry
+        self._previous_move = None
+        if down and g.status in ("Hold", "Alarm"):
+            return
+        actuator = self.world.machine_config.z_actuator
+        delay_ms = actuator.engage_delay_ms if down else actuator.release_delay_ms
+        if immediate or delay_ms <= 0:
+            self._z_timer = None
+            g.z_down = down
+        elif self._z_timer is not None and self._z_timer.down == down:
+            return  # Repeating a command must not restart its timer.
+        elif not down and not g.z_down:
+            self._z_timer = None  # Cancel engagement before contact.
+        elif self._z_timer is not None or down != g.z_down:
+            self._z_timer = _ZTransition(delay_ms / 1000.0, time.perf_counter(), down)
+            self._reschedule(self._z_timer)
+        await self._route_touch()
 
-        if self.world.gantry.status not in ("Hold", "Alarm"):
-            if self._active_move is not None:
-                seg = self._active_move
-                seg.elapsed_sec += scaled_dt
-                if seg.duration_sec <= 0.0 or seg.elapsed_sec >= seg.duration_sec:
-                    self.world.gantry.x_mm = seg.end_x
-                    self.world.gantry.y_mm = seg.end_y
-                    self.world.gantry.feedrate = 0.0
-                    self.world.gantry.status = "Idle"
-                    self._active_move = None
-                    if not seg.done_future.done():
-                        seg.done_future.set_result(None)
-                else:
-                    t = seg.elapsed_sec / seg.duration_sec
-                    self.world.gantry.x_mm = seg.start_x + (seg.end_x - seg.start_x) * t
-                    self.world.gantry.y_mm = seg.start_y + (seg.end_y - seg.start_y) * t
-                    self.world.gantry.feedrate = seg.feedrate
-                    self.world.gantry.status = "Run"
-            elif self._active_dwell is not None:
-                dwell = self._active_dwell
-                dwell.elapsed_sec += scaled_dt
-                if dwell.elapsed_sec >= dwell.duration_sec:
-                    self._active_dwell = None
-                    self.world.gantry.status = "Idle"
-                    if not dwell.done_future.done():
-                        dwell.done_future.set_result(None)
+    async def _route_touch(self) -> None:
+        g = self.world.gantry
+        # Pressure ends when retraction starts. Z reaches its raised position later.
+        await self.touch_router.update(g.x_mm, g.y_mm, g.z_down and self._z_timer is None)
 
-        await self.touch_router.update(
-            self.world.gantry.x_mm,
-            self.world.gantry.y_mm,
-            self.world.gantry.z_down,
-        )
-        if self.on_tick is not None:
+    def _reschedule(self, timer: _Timer) -> None:
+        """Wake the loop if a new command ends before its scheduled wake-up."""
+        if (
+            self._wake is not None
+            and not self._wake.done()
+            and timer.deadline(self.world.rack_config.simulation.time_scale) < self._wake_at
+        ):
+            self._wake.set_result(None)
+
+    async def wait_for_step(self, next_tick: float) -> None:
+        """Wait for the next sample or command boundary, whichever comes first."""
+        loop = asyncio.get_running_loop()
+        scale = self.world.rack_config.simulation.time_scale
+        while True:
+            deadline = next_tick
+            if self._segment is not None and self.world.gantry.status == "Run":
+                deadline = min(deadline, self._segment.timer.deadline(scale))
+            if self._z_timer is not None:
+                deadline = min(deadline, self._z_timer.deadline(scale))
+            delay = deadline - time.perf_counter()
+            if delay <= 0:
+                return
+
+            self._wake_at = deadline
+            wake = self._wake = loop.create_future()
+            # Only the wait runs off-loop. Commands and realtime bytes remain responsive.
+            if sys.platform == "win32":
+                sleeper = loop.run_in_executor(None, _sleep_until, deadline)
+            else:
+                sleeper = asyncio.create_task(asyncio.sleep(delay))
+            try:
+                await asyncio.wait((wake, sleeper), return_when=asyncio.FIRST_COMPLETED)
+                if sleeper.done():
+                    sleeper.result()
+            finally:
+                self._wake = None
+                sleeper.cancel()
+
+    async def step(self, dt_sec: float | None = None, *, publish: bool = True) -> None:
+        """Use monotonic elapsed time in production, or an explicit delta for manual steps."""
+        now = time.perf_counter()
+        scale = self.world.rack_config.simulation.time_scale
+        g = self.world.gantry
+        seg = self._segment
+        if seg is None:
+            # Don't spend a previous segment's overrun on a later, unrelated command.
+            self._previous_move = None
+        elif g.status == "Run":
+            seg.timer.advance(now, scale, dt_sec)
+            remaining = seg.timer.remaining_sec
+            move = seg.move
+            if remaining <= 0.0:
+                if move is not None:
+                    g.x_mm, g.y_mm = move.end_x, move.end_y
+                    self._previous_move = seg.timer
+                g.feedrate = 0.0
+                g.status = "Idle"
+                self._segment = None
+                if not seg.done_future.done():
+                    seg.done_future.set_result(None)
+            elif move is not None:
+                t = 1.0 - remaining / seg.duration_sec
+                g.x_mm = move.start_x + (move.end_x - move.start_x) * t
+                g.y_mm = move.start_y + (move.end_y - move.start_y) * t
+                g.feedrate = move.feedrate
+
+        if self._z_timer is not None:
+            self._z_timer.advance(now, scale, dt_sec)
+            if self._z_timer.remaining_sec <= 0.0:
+                g.z_down = self._z_timer.down
+                self._z_timer = None
+        await self._route_touch()
+        if publish and self.on_tick is not None:
             await self.on_tick()
 
     async def execute_line(self, raw_line: str) -> str | None:
@@ -183,10 +264,7 @@ class GrblMotionEngine:
             if self._line_counter >= self.world.faults.grbl_alarm_after_lines:
                 self._alarm_active = True
                 self.world.gantry.status = "Alarm"
-                self.world.gantry.z_down = False
-                await self.touch_router.update(
-                    self.world.gantry.x_mm, self.world.gantry.y_mm, False
-                )
+                await self._set_z(False, immediate=True)
                 resp = "ALARM:1\r\n"
                 await self._record_log(cleaned, resp.strip(), t0)
                 return resp
@@ -208,10 +286,7 @@ class GrblMotionEngine:
             return "ok\r\n"
 
         if cmd == "$H":
-            self.world.gantry.z_down = False
-            await self.touch_router.update(
-                self.world.gantry.x_mm, self.world.gantry.y_mm, False
-            )
+            await self._set_z(False, immediate=True)
             hx, hy = self.world.machine_config.machine.home_position_mm
             rapid = self.world.machine_config.machine.feedrate_mm_per_min.rapid_travel
             await self._run_move(hx, hy, rapid)
@@ -220,43 +295,14 @@ class GrblMotionEngine:
         if cmd in ("G21", "G90"):
             return "ok\r\n"
 
-        if cmd in ("M5", "M9"):
-            self.world.gantry.z_down = False
-            await self.touch_router.update(
-                self.world.gantry.x_mm, self.world.gantry.y_mm, False
-            )
-            return "ok\r\n"
-
-        if cmd == "M8":
-            self.world.gantry.z_down = True
-            await self.touch_router.update(
-                self.world.gantry.x_mm, self.world.gantry.y_mm, True
-            )
-            return "ok\r\n"
-
         tokens = {letter: float(val) for letter, val in _TOKEN_RE.findall(cmd)}
         if "M" in tokens:
             m_code = int(tokens["M"])
-            if m_code == 3:
-                s_val = tokens.get("S", 1000.0)
-                self.world.gantry.z_down = s_val > 0.0
-                await self.touch_router.update(
-                    self.world.gantry.x_mm,
-                    self.world.gantry.y_mm,
-                    self.world.gantry.z_down,
-                )
+            if m_code in (3, 5):
+                await self._set_z(m_code == 3 and tokens.get("S", 1000.0) > 0.0)
                 return "ok\r\n"
-            if m_code in (5, 9):
-                self.world.gantry.z_down = False
-                await self.touch_router.update(
-                    self.world.gantry.x_mm, self.world.gantry.y_mm, False
-                )
-                return "ok\r\n"
-            if m_code == 8:
-                self.world.gantry.z_down = True
-                await self.touch_router.update(
-                    self.world.gantry.x_mm, self.world.gantry.y_mm, True
-                )
+            if m_code in (8, 9):
+                await self._set_z(m_code == 8, immediate=True)
                 return "ok\r\n"
 
         if "G" in tokens:
@@ -279,7 +325,7 @@ class GrblMotionEngine:
             if g_code == 4:
                 p_sec = max(0.0, tokens.get("P", 0.0))
                 if p_sec > 0.0:
-                    await self._run_dwell(p_sec)
+                    await self._run_segment(p_sec)
                 return "ok\r\n"
 
         return "error:20\r\n"
@@ -293,31 +339,23 @@ class GrblMotionEngine:
             self.world.gantry.y_mm = target_y
             return
 
-        duration_sec = dist / (feedrate / 60.0)
-        loop = asyncio.get_running_loop()
-        done: asyncio.Future[None] = loop.create_future()
-        self._active_move = _MoveSegment(
-            start_x=sx,
-            start_y=sy,
-            end_x=target_x,
-            end_y=target_y,
-            duration_sec=duration_sec,
-            elapsed_sec=0.0,
-            feedrate=feedrate,
-            done_future=done,
-        )
-        self.world.gantry.status = "Run"
-        await done
+        move = _Move(sx, sy, target_x, target_y, feedrate)
+        await self._run_segment(dist / (feedrate / 60.0), move)
 
-    async def _run_dwell(self, duration_sec: float) -> None:
-        loop = asyncio.get_running_loop()
-        done: asyncio.Future[None] = loop.create_future()
-        self._active_dwell = _DwellTask(
-            duration_sec=duration_sec,
-            elapsed_sec=0.0,
-            done_future=done,
-        )
-        self.world.gantry.status = "Run"
+    async def _run_segment(self, duration_sec: float, move: _Move | None = None) -> None:
+        # Chain contiguous moves to the previous deadline, including any overrun
+        # and the time spent dispatching the next line. Each G4 gets its full wait.
+        previous = self._previous_move
+        self._previous_move = None
+        if move is not None and previous is not None:
+            timer = _Timer(duration_sec + previous.remaining_sec, previous.last)
+        else:
+            timer = _Timer(duration_sec, time.perf_counter())
+        done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._segment = _Segment(timer, duration_sec, done, move)
+        if self.world.gantry.status != "Hold":
+            self.world.gantry.status = "Run"
+            self._reschedule(timer)
         await done
 
     async def _record_log(self, line: str, response: str, t0: float) -> None:
