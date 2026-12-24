@@ -11,8 +11,51 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Any
 
-from virtual_loom.schemas import CalibrationPoints, SlotPose
+from virtual_loom.schemas import Bezel, CalibrationPoints, DeviceProfile, SlotPose
+
+
+def station_to_pose(
+    station_mm: tuple[float, float], body_size_mm: tuple[float, float, float]
+) -> SlotPose:
+    """Cog v2 uses the bottom left datum (-40, 86) relative to a fixed station."""
+    x, y = station_mm
+    w, h, _ = body_size_mm
+    return SlotPose(center_mm=(x - 40 + w / 2, y + 86 - h / 2))
+
+
+def mounted_profile(
+    profiles: dict[str, DeviceProfile], profile_id: str, station_mm: tuple[float, float]
+) -> dict[str, Any]:
+    profile = profiles.get(profile_id)
+    if profile is None:
+        raise ValueError(f"Unknown profile_id: {profile_id}")
+    return {
+        **profile.model_dump(exclude={"body_size_mm"}),
+        "profile_id": profile_id,
+        "station_mm": station_mm,
+        "physical_size_mm": profile.body_size_mm,
+        "pose": station_to_pose(station_mm, profile.body_size_mm),
+    }
+
+
+def _screen_offset(yaw_deg: float, bezel: Bezel) -> tuple[float, float]:
+    top, right, bottom, left = bezel
+    dx, dy = (left - right) / 2, (top - bottom) / 2
+    angle = math.radians(yaw_deg)
+    c, s = math.cos(angle), math.sin(angle)
+    return dx * c - dy * s, dx * s + dy * c
+
+
+def screen_geometry(
+    pose: SlotPose, size: tuple[float, float, float], bezel: Bezel
+) -> tuple[tuple[float, float], float, float]:
+    """Rotate the active-display offset about the body centre."""
+    top, right, bottom, left = bezel
+    dx, dy = _screen_offset(pose.yaw_deg, bezel)
+    cx, cy = pose.center_mm
+    return (cx + dx, cy + dy), size[0] - left - right, size[1] - top - bottom
 
 
 def pose_to_corners(
@@ -72,20 +115,30 @@ def corners_to_pose(
     return ((cx, cy), yaw_deg, width_mm, height_mm)
 
 
+def calibration_to_body(
+    cal: CalibrationPoints, thickness: float, bezel: Bezel
+) -> tuple[SlotPose, tuple[float, float, float]]:
+    (x, y), yaw, w, h = corners_to_pose(cal.physical_mm)
+    dx, dy = _screen_offset(yaw, bezel)
+    top, right, bottom, left = bezel
+    return SlotPose(center_mm=(round(x - dx, 6), round(y - dy, 6)), yaw_deg=yaw), (
+        round(w + left + right, 6), round(h + top + bottom, 6), thickness
+    )
+
+
 def build_calibration_points(
     pose: SlotPose,
     physical_size_mm: tuple[float, float, float],
     screen_resolution: tuple[int, int],
+    bezel_mm: Bezel = (0, 0, 0, 0),
 ) -> CalibrationPoints:
     """Build CalibrationPoints from a SlotPose, physical size, and screen resolution."""
     res_w, res_h = screen_resolution
     pixel = [[0, 0], [res_w, 0], [res_w, res_h], [0, res_h]]
-    physical_mm = pose_to_corners(
-        pose.center_mm,
-        pose.yaw_deg,
-        physical_size_mm[0],
-        physical_size_mm[1],
-    )
+    center, w, h = screen_geometry(pose, physical_size_mm, bezel_mm)
+    if min(w, h, physical_size_mm[2], res_w, res_h) <= 0:
+        raise ValueError("Invalid active screen dimensions")
+    physical_mm = pose_to_corners(center, pose.yaw_deg, w, h)
     return CalibrationPoints(pixel=pixel, physical_mm=physical_mm)
 
 
@@ -95,11 +148,10 @@ def world_mm_to_pixel(
     screen_resolution: tuple[int, int],
     x_mm: float,
     y_mm: float,
+    bezel_mm: Bezel = (0, 0, 0, 0),
 ) -> tuple[int, int] | None:
     """Map world (x_mm, y_mm) to integer screen pixel (u, v), or None if outside."""
-    cx, cy = pose.center_mm
-    w = physical_size_mm[0]
-    h = physical_size_mm[1]
+    (cx, cy), w, h = screen_geometry(pose, physical_size_mm, bezel_mm)
     if w <= 0.0 or h <= 0.0:
         return None
 

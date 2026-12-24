@@ -66,19 +66,22 @@
 ```json
 {
   "slot_id": "phone_01",
-  "model_name": "Generic-6.7-inch",
+  "model_name": "iPhone 16 Pro",
+  "profile_id": "iphone_16_pro",
+  "station_mm": [44, 88],
+  "bezel_mm": [1.44, 1.44, 1.44, 1.44],
   "adapter_type": "web_mock",
   "adapter_target": "internal://mock-phone/phone_01",
-  "physical_size_mm": [72.0, 160.0, 8.2],
-  "screen_resolution": [1080, 2400],
+  "physical_size_mm": [71.5, 149.6, 8.25],
+  "screen_resolution": [1206, 2622],
   "pose": {
-    "center_mm": [56.0, 100.0],
+    "center_mm": [39.75, 99.2],
     "yaw_deg": 0.0
   },
   "safe_margin_mm": 2.0,
   "calibration_points": {
-    "pixel": [[0, 0], [1080, 0], [1080, 2400], [0, 2400]],
-    "physical_mm": [[20.0, 20.0], [92.0, 20.0], [92.0, 180.0], [20.0, 180.0]]
+    "pixel": [[0, 0], [1206, 0], [1206, 2622], [0, 2622]],
+    "physical_mm": [[5.44, 25.84], [74.06, 25.84], [74.06, 172.56], [5.44, 172.56]]
   },
   "pose_drifted": false
 }
@@ -88,9 +91,9 @@
 - 工作台物理坐标：原点 `(0, 0)` 在左上角（与 `loom-motion` 默认 `phones.yaml` 一致），`+X` 向右，`+Y` 向下（对应屏幕 `v` 增大的方向）。
 - 3D 视口映射：Three.js 中 `X_3d = x_mm`，`Z_3d = y_mm`，`Y_3d = 高度`（桌面为 `0`，向上为正）。这样俯视图直接和物理坐标系重合，不需要做镜像翻转。
 - 四个角点顺序严格为：`[左上(0,0), 右上(W,0), 右下(W,H), 左下(0,H)]`。
-- **从 `pose` 算 `calibration_points.physical_mm`**：以 `center_mm` 为中心，宽 `w = physical_size_mm[0]`、高 `h = physical_size_mm[1]`，绕中心旋转 `yaw_deg`（顺时针为正）得到 4 个角点。
-- **从 `calibration_points.physical_mm` 反算 `pose`**：当网关只传 4 个角点时，取 4 点质心作为 `center_mm`，顶边向量 `(p1 - p0)` 算宽和 `yaw_deg`，左边向量 `(p3 - p0)` 算高。
-- `pose_drifted`：用户只在 3D 界面里鼠标拖歪手机时，该字段变为 `true`（仅改物理真值）；当外部重新下发标定或在 UI 点击“标记已对齐”后归零。
+- `PATCH /api/slots/{slot_id}` 可提交 `{"profile_id":"android_budget_67"}`。机身中心为 `station_mm + (W/2 − 40, 86 − H/2)`，切换机型时同步重算四角。
+- `bezel_mm` 顺序为上、右、下、左。有效区中心相对机身偏移 `((左−右)/2, (上−下)/2)`，与有效区四角一同绕机身中心顺时针旋转 `yaw_deg`。触控反算使用同一有效区。
+- 从四点反算时，以顶边求偏角，从质心扣除已旋转的显示区偏移，宽高加回边框。兼容网关的显式 `pose` 和 `pose_drifted` 字段。
 
 ---
 
@@ -98,13 +101,13 @@
 
 | 方法与路径 | 请求 / 响应 |
 | :--- | :--- |
-| `GET /api/power` | 返回所有槽位的电源与温度字典及全局风扇转速 |
+| `GET /api/power` | 返回所有槽位的电源与温度字典及全局风扇转速。V1 无风扇，保留 `fan_rpm` 并默认返回 0 |
 | `PATCH /api/power/{slot_id}` | 请求体 `{"charging": true}`，返回更新后的单槽位电源状态 |
 
 `GET /api/power` 响应示例：
 ```json
 {
-  "fan_rpm": 1800,
+  "fan_rpm": 0,
   "ambient_temp_c": 26.0,
   "slots": {
     "phone_01": {

@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import type { MockMode, SlotState } from "../types/protocol";
+import type { SlotState } from "../types/protocol";
 
 function roundedRect(w: number, h: number, radius: number, cx = 0, cy = 0): THREE.Shape {
   const shape = new THREE.Shape();
@@ -14,13 +14,15 @@ function roundedRect(w: number, h: number, radius: number, cx = 0, cy = 0): THRE
   return shape;
 }
 
-/** Keep the complete mechanical assembly in one draw call per movable phone. */
-function buildPhone([w, h, t]: SlotState["physical_size_mm"]) {
+function buildPhone(slot: SlotState) {
+  const [w, h, t] = slot.physical_size_mm;
+  const [bt, br, bb, bl] = slot.bezel_mm;
+  const radius = slot.corner_radius_mm;
   const scale = Math.min(1, w / 64, h / 100, t / 5);
   const top = t / 2;
   const parts: THREE.BufferGeometry[] = [];
 
-  function part(shape: THREE.Shape, color: number, depth = 0, bevel = 0) {
+  function part(shape: THREE.Shape, color: THREE.ColorRepresentation, depth = 0, bevel = 0) {
     const geometry = depth > 0
       ? new THREE.ExtrudeGeometry(shape, {
           depth: depth - 2 * bevel,
@@ -42,72 +44,107 @@ function buildPhone([w, h, t]: SlotState["physical_size_mm"]) {
   }
 
   // The shell includes a satin back, machined rim, polished edge and glass gasket.
-  function layer(base: number, end: number, inset: number, bevel: number, color: number) {
+  function layer(base: number, end: number, inset: number, bevel: number, color: THREE.ColorRepresentation) {
     const margin = (inset + bevel) * scale;
-    const shell = roundedRect(w - 2 * margin, h - 2 * margin, 9 * scale - margin);
+    const shell = roundedRect(w - 2 * margin, h - 2 * margin, Math.max(0.1, radius - margin));
     part(shell, color, end - base, bevel * scale).rotateX(-Math.PI / 2).translate(0, base, 0);
   }
-  layer(-top, -top + 0.8 * scale, 0.65, 0.35, 0x253040);
-  layer(-top + 0.8 * scale, top - 1.1 * scale, 0.35, 0.55, 0x55677b);
-  layer(top - 1.1 * scale, top - 0.78 * scale, 0.32, 0.14, 0xb1bfce);
-  layer(top - 0.78 * scale, top - 0.16 * scale, 0.54, 0.29, 0x111923);
+  layer(-top, -top + 0.8 * scale, 0.65, 0.35, slot.finish);
+  layer(-top + 0.8 * scale, top - 1.1 * scale, 0, 0.55, slot.finish);
+  layer(top - 1.1 * scale, top - 0.78 * scale, 0.1, 0.14, 0xb1bfce);
+  layer(top - 0.78 * scale, top - 0.06 * scale, 0.28, 0.29, 0x111923);
 
   // Flush volume / power keys and antenna breaks on the long edges.
   for (const side of [-1, 1]) {
-    for (const z of side < 0 ? [-0.23, -0.14] : [-0.09]) {
+    // Reference keys to the bottom stop, clear of both vise pad pairs.
+    for (const distance of side < 0 ? [82, 94] : [78]) {
       const key = roundedRect((side < 0 ? 8 : 13) * scale, 1.9 * scale, 0.87 * scale);
       part(key, 0xa6b3bf, 0.35 * scale, 0.14 * scale)
         .rotateY(side * Math.PI / 2)
-        .translate(side * (w / 2 - 0.35 * scale), 0, z * h);
+        .translate(side * (w / 2), 0, h / 2 - distance * scale);
     }
-    for (const end of [-1, 1]) {
+    for (const distance of [30, 106]) {
       part(roundedRect(1.1 * scale, t - 3 * scale, 0.1 * scale), 0x2a3443)
         .rotateY(side * Math.PI / 2)
-        .translate(side * (w / 2 - 0.2 * scale), -0.15 * scale, end * h * 0.39);
+        .translate(side * (w / 2 + 0.01 * scale), -0.15 * scale, h / 2 - distance * scale);
     }
   }
 
   // Bottom connector, contact tongue and two arrays of acoustic ports.
   const front = h / 2;
   part(roundedRect(10 * scale, 3.6 * scale, 1.7 * scale), 0xb3c1cf, 0.14 * scale)
-    .translate(0, 0, front - 0.35 * scale);
+    .translate(0, 0, front - 0.12 * scale);
   part(roundedRect(9 * scale, 2.9 * scale, 1.4 * scale), 0x090f17)
-    .translate(0, 0, front - 0.1 * scale);
-  part(roundedRect(6 * scale, 0.6 * scale, 0.25 * scale), 0x8b98a8).translate(0, 0, front);
+    .translate(0, 0, front + 0.03 * scale);
+  part(roundedRect(6 * scale, 0.6 * scale, 0.25 * scale), 0x8b98a8).translate(0, 0, front + 0.05 * scale);
   for (const side of [-1, 1]) {
-    for (let i = 0; i < 6; i++) {
+    // Leave the two bottom stop pads clear (14 mm in from either side).
+    for (let i = 0; i < 4; i++) {
       const hole = new THREE.Shape();
       hole.absarc(0, 0, 0.77 * scale, 0, Math.PI * 2);
-      part(hole, 0x0a1019).translate(side * (10 + 2.6 * i) * scale, 0, front - 0.1 * scale);
+      part(hole, 0x0a1019).translate(side * (9 + 2.5 * i) * scale, 0, front + 0.03 * scale);
     }
   }
 
-  const aperture = roundedRect(w - 4 * scale, h - 4 * scale, 7 * scale);
-  const sensorY = h / 2 - 5.8 * scale;
-  const cutout = roundedRect(21 * scale, 4.6 * scale, 2.3 * scale, 0, sensorY);
-  aperture.holes.push(cutout);
-  part(roundedRect(10 * scale, 0.95 * scale, 0.45 * scale), 0x687687)
-    .rotateX(-Math.PI / 2)
-    .translate(-2 * scale, top, -sensorY);
-  const lens = new THREE.Shape();
-  lens.absarc(0, 0, 1.36 * scale, 0, Math.PI * 2);
-  part(lens, 0x345a7d).rotateX(-Math.PI / 2).translate(6.7 * scale, top, -sensorY);
+  // Local +Y on the glass maps to machine -Y after the X rotation.
+  const dw = w - bl - br, dh = h - bt - bb;
+  const dx = (bl - br) / 2, dy = (bb - bt) / 2;
+  const aperture = roundedRect(dw, dh, Math.max(0.4, radius - Math.min(bt, bl, br, bb)), dx, dy);
+  const mask = (shape: THREE.Shape, color: number, height = top - 0.03) =>
+    part(shape, color).rotateX(-Math.PI / 2).translate(0, height, 0);
+  const sensorY = h / 2 - bt - 4.5;
+  const lens = (x: number, y: number, height?: number) => {
+    const shape = new THREE.Shape();
+    shape.absarc(x, y, 1.1, 0, 2 * Math.PI);
+    mask(shape, 0x345a7d, height);
+  };
+  switch (slot.cutout) {
+    case "pill":
+      aperture.holes.push(roundedRect(21, 4.6, 2.3, 0, sensorY));
+      mask(roundedRect(9, 0.8, 0.4, -2, sensorY), 0x374151);
+      lens(7, sensorY);
+      break;
+    case "punch_hole": {
+      const hole = new THREE.Path();
+      hole.absarc(0, sensorY, 1.95, 0, Math.PI * 2);
+      aperture.holes.push(hole);
+      lens(0, sensorY);
+      break;
+    }
+    case "waterdrop": {
+      const edge = h / 2 - bt;
+      const drop = new THREE.Path();
+      drop.moveTo(-6, edge - 0.01);
+      drop.bezierCurveTo(-3, edge - 0.01, -3.6, edge - 5.4, 0, edge - 5.4);
+      drop.bezierCurveTo(3.6, edge - 5.4, 3, edge - 0.01, 6, edge - 0.01);
+      drop.closePath();
+      aperture.holes.push(drop);
+      lens(0, edge - 2.6);
+      break;
+    }
+    case "none": {
+      const y = (h - bt) / 2;
+      mask(roundedRect(12, 1.2, 0.6, 0, y), 0x57616c);
+      lens(-12, y);
+      for (const r of [4.8, 4.35]) {
+        const circle = new THREE.Shape();
+        circle.absarc(0, (bb - h) / 2, r, 0, Math.PI * 2);
+        mask(circle, r > 4.5 ? 0x85909e : 0x202938, r > 4.5 ? top - 0.04 : top - 0.02);
+      }
+    }
+  }
 
   const body = mergeGeometries(parts);
   for (const part of parts) part.dispose();
 
-  // The gateway maps pixels over the full physical rectangle. Crop to the bezel
-  // with UVs in that coordinate system so taps stay under the tip even near edges.
+  // Map the complete canvas to the calibrated display, including asymmetric bezels.
   const screen = new THREE.ShapeGeometry(aperture, 8);
   const { position, uv } = screen.attributes;
   for (let i = 0; i < position.count; i++) {
-    uv.setXY(i, 0.5 + position.getX(i) / w, 0.5 + position.getY(i) / h);
+    uv.setXY(i, 0.5 + (position.getX(i) - dx) / dw, 0.5 + (position.getY(i) - dy) / dh);
   }
   screen.rotateX(-Math.PI / 2).translate(0, top, 0);
-  const perimeter = roundedRect(w, h, 9 * scale).getPoints(8);
-  const outline = new THREE.BufferGeometry().setFromPoints(perimeter)
-    .rotateX(-Math.PI / 2).translate(0, top, 0);
-  return { body, screen, outline };
+  return { body, screen };
 }
 
 /** A soft studio strip reflected in the glass, visible only in the orbit view. */
@@ -135,7 +172,7 @@ function glassSheen() {
         float strip = smoothstep(-0.18, -0.15, d) - smoothstep(0.09, 0.12, d);
         float grazing = 1.0 - max(0.0, view.y);
         vec3 tint = mix(vec3(0.38, 0.62, 0.86), vec3(1.0), strip);
-        gl_FragColor = vec4(tint, 0.20 + 0.46 * grazing);
+        gl_FragColor = vec4(tint, 0.055 + 0.12 * grazing);
         #include <colorspace_fragment>
       }
     `,
@@ -152,26 +189,21 @@ export class PhoneSlotMesh {
   private readonly bodyMesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
   private readonly screenMesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
   private readonly sheenMesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
-  private readonly outlineMesh: THREE.LineLoop<THREE.BufferGeometry, THREE.LineBasicMaterial>;
-  private builtSizeMm: [number, number, number];
   private tapCount = 0;
   private scrollY = 0;
   private activePointer: [number, number] | null = null;
   private strokes: [number, number][][] = [];
-  private selected = false;
 
   constructor(slot: SlotState) {
     this.slot = slot;
-    this.builtSizeMm = [...slot.physical_size_mm];
-    this.canvas.width = 360;
-    this.canvas.height = 800;
+    this.sizeCanvas();
     const ctx = this.canvas.getContext("2d");
     if (!ctx) throw new Error("Failed to acquire 2D canvas context");
     this.ctx = ctx;
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.anisotropy = 4;
 
-    const { body, screen, outline } = buildPhone(this.builtSizeMm);
+    const { body, screen } = buildPhone(slot);
     this.bodyMesh = new THREE.Mesh(body, new THREE.MeshStandardMaterial({
       vertexColors: true, metalness: 0.43, roughness: 0.35,
     }));
@@ -180,49 +212,49 @@ export class PhoneSlotMesh {
       map: this.texture, toneMapped: false,
     }));
     this.sheenMesh = new THREE.Mesh(screen, glassSheen());
-    this.outlineMesh = new THREE.LineLoop(outline, new THREE.LineBasicMaterial());
-    // Keep selection and cosmetic reflection out of the calibrated camera streams.
     this.sheenMesh.layers.set(1);
-    this.outlineMesh.layers.set(1);
-    this.group.add(this.bodyMesh, this.screenMesh, this.sheenMesh, this.outlineMesh);
+    this.screenMesh.name = "Active display";
+    this.bodyMesh.name = "Phone housing";
+    this.group.add(this.bodyMesh, this.screenMesh, this.sheenMesh);
     this.group.name = slot.slot_id;
-    for (const mesh of this.group.children) mesh.userData.slotId = slot.slot_id;
-
     this.syncSlot(slot);
     this.redrawScreen();
   }
 
+  private sizeCanvas(): void {
+    const [width, height] = this.slot.screen_resolution;
+    this.canvas.width = 420;
+    this.canvas.height = Math.round(420 * height / width);
+  }
+
   public syncSlot(slot: SlotState): void {
-    const refresh = this.slot.mock_mode !== slot.mock_mode ||
-      this.slot.screen_resolution.some((value, i) => value !== slot.screen_resolution[i]);
+    const prev = this.slot;
+    const changed = prev.profile_id !== slot.profile_id || prev.finish !== slot.finish ||
+      prev.corner_radius_mm !== slot.corner_radius_mm || prev.cutout !== slot.cutout ||
+      prev.bezel_mm.some((v, i) => v !== slot.bezel_mm[i]) ||
+      prev.physical_size_mm.some((v, i) => v !== slot.physical_size_mm[i]);
     this.slot = slot;
-    if (this.builtSizeMm.some((value, i) => value !== slot.physical_size_mm[i])) {
-      this.builtSizeMm = [...slot.physical_size_mm];
-      const { body, screen, outline } = buildPhone(this.builtSizeMm);
+    if (changed) {
+      const { body, screen } = buildPhone(slot);
       this.disposeGeometry();
       this.bodyMesh.geometry = body;
       this.screenMesh.geometry = this.sheenMesh.geometry = screen;
-      this.outlineMesh.geometry = outline;
     }
-    this.group.position.set(slot.pose.center_mm[0], this.builtSizeMm[2] / 2, slot.pose.center_mm[1]);
+    if (changed || prev.screen_resolution.some((v, i) => v !== slot.screen_resolution[i])) {
+      this.activePointer = null;
+      this.strokes = [];
+      this.tapCount = this.scrollY = 0;
+      this.texture.dispose(); // Resolutions may change the GPU texture dimensions.
+      this.sizeCanvas();
+      this.redrawScreen();
+    } else if (prev.mock_mode !== slot.mock_mode) this.redrawScreen();
+    const [x, z] = slot.pose.center_mm;
+    this.group.position.set(x, (slot.station_mm ? 4.5 : 0) + slot.physical_size_mm[2] / 2, z);
     this.group.rotation.y = -THREE.MathUtils.degToRad(slot.pose.yaw_deg);
-    this.updateOutline();
-    if (refresh) this.redrawScreen();
   }
 
-  public setSelected(selected: boolean): void {
-    this.selected = selected;
-    this.updateOutline();
-  }
-
-  private updateOutline(): void {
-    this.outlineMesh.visible = this.selected || this.slot.pose_drifted;
-    this.outlineMesh.material.color.setHex(this.selected ? 0x2563eb : 0xd97706);
-  }
-
-  public setMockMode(mode: MockMode): void {
-    this.slot = { ...this.slot, mock_mode: mode };
-    this.redrawScreen();
+  public get screenHeight(): number {
+    return this.group.position.y + this.slot.physical_size_mm[2] / 2;
   }
 
   public applyTouch(action: "down" | "move" | "up", u: number, v: number): void {
@@ -303,14 +335,14 @@ export class PhoneSlotMesh {
     }
 
     ctx.fillStyle = "#FFFFFF";
-    ctx.fillRect(0, 0, cw, 69);
+    ctx.fillRect(0, 0, cw, 84);
     ctx.fillStyle = "#334155";
     ctx.font = "bold 16px monospace";
-    ctx.fillText(this.slot.slot_id, 26, 61, 178);
+    ctx.fillText(this.slot.slot_id, 26, 77, 178);
     ctx.fillStyle = "#61728B";
     ctx.font = "15px monospace";
     ctx.textAlign = "right";
-    ctx.fillText(`taps ${this.tapCount}`, cw - 26, 61);
+    ctx.fillText(`taps ${this.tapCount}`, cw - 26, 77);
     ctx.textAlign = "left";
 
     ctx.strokeStyle = "#2563EB";
@@ -336,7 +368,6 @@ export class PhoneSlotMesh {
 
   private disposeGeometry(): void {
     this.bodyMesh.geometry.dispose();
-    this.outlineMesh.geometry.dispose();
     this.screenMesh.geometry.dispose();
   }
 
@@ -344,7 +375,6 @@ export class PhoneSlotMesh {
     this.disposeGeometry();
     this.texture.dispose();
     this.bodyMesh.material.dispose();
-    this.outlineMesh.material.dispose();
     this.screenMesh.material.dispose();
     this.sheenMesh.material.dispose();
   }

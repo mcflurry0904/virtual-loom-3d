@@ -80,6 +80,8 @@ async def patch_slot(
     world = _get_world(request)
     try:
         slot = world.patch_slot(slot_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found") from exc
     await _get_adapters(request).ensure_slot(slot)

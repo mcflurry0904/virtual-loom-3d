@@ -7,7 +7,12 @@ from typing import Any
 
 import yaml
 
-from virtual_loom.geometry import build_calibration_points, corners_to_pose
+from virtual_loom.geometry import (
+    build_calibration_points,
+    calibration_to_body,
+    mounted_profile,
+    station_to_pose,
+)
 from virtual_loom.schemas import (
     CameraConfig,
     FaultConfig,
@@ -19,7 +24,6 @@ from virtual_loom.schemas import (
     SlotConfig,
     SlotCreateRequest,
     SlotPatchRequest,
-    SlotPose,
     SlotState,
     SlotUpsertRequest,
     VirtualRackConfig,
@@ -27,19 +31,12 @@ from virtual_loom.schemas import (
 
 
 def _slot_from_config(cfg: SlotConfig) -> SlotState:
-    cal = build_calibration_points(cfg.pose, cfg.physical_size_mm, cfg.screen_resolution)
-    target = cfg.adapter_target or f"internal://mock-phone/{cfg.slot_id}"
     return SlotState(
-        slot_id=cfg.slot_id,
-        model_name=cfg.model_name,
-        adapter_type=cfg.adapter_type,
-        adapter_target=target,
-        physical_size_mm=cfg.physical_size_mm,
-        screen_resolution=cfg.screen_resolution,
-        pose=cfg.pose,
-        safe_margin_mm=cfg.safe_margin_mm,
-        calibration_points=cal,
-        pose_drifted=False,
+        **cfg.model_dump(exclude={"initial_battery_pct", "charging", "adapter_target"}),
+        adapter_target=cfg.adapter_target or f"internal://mock-phone/{cfg.slot_id}",
+        calibration_points=build_calibration_points(
+            cfg.pose, cfg.physical_size_mm, cfg.screen_resolution, cfg.bezel_mm
+        ),
     )
 
 
@@ -63,6 +60,9 @@ class WorldState:
         )
         self.grbl_connected: bool = False
         self.slots: dict[str, SlotState] = {}
+        self.stations = {
+            cfg.slot_id: cfg.station_mm for cfg in rack_config.slots if cfg.station_mm is not None
+        }
         self.power_slots: dict[str, PowerSlotState] = {}
         self.fan_rpm: int = rack_config.simulation.default_fan_rpm
         self.ambient_temp_c: float = rack_config.simulation.ambient_temp_c
@@ -93,53 +93,34 @@ class WorldState:
     def create_slot(self, req: SlotCreateRequest) -> SlotState:
         if req.slot_id in self.slots:
             raise ValueError(f"Slot '{req.slot_id}' already exists")
-        pose, size = self._resolve_pose_and_size(
-            req.pose, req.physical_size_mm, req.calibration_points
-        )
-        cal = req.calibration_points or build_calibration_points(
-            pose, size, req.screen_resolution
-        )
-        slot = SlotState(
-            slot_id=req.slot_id,
-            model_name=req.model_name,
-            adapter_type=req.adapter_type,
-            adapter_target=req.adapter_target or f"internal://mock-phone/{req.slot_id}",
-            physical_size_mm=size,
-            screen_resolution=req.screen_resolution,
-            pose=pose,
-            safe_margin_mm=req.safe_margin_mm,
-            calibration_points=cal,
-            pose_drifted=False,
-            mock_mode=req.mock_mode,
-        )
-        self.slots[req.slot_id] = slot
-        self.power_slots.setdefault(
-            req.slot_id,
-            PowerSlotState(slot_id=req.slot_id, temp_c=self.ambient_temp_c + 2.0),
-        )
-        return slot
+        return self.upsert_slot(req.slot_id, req)
 
     def upsert_slot(self, slot_id: str, req: SlotUpsertRequest) -> SlotState:
-        pose, size = self._resolve_pose_and_size(
-            req.pose, req.physical_size_mm, req.calibration_points
-        )
-        cal = req.calibration_points or build_calibration_points(
-            pose, size, req.screen_resolution
-        )
-        slot = SlotState(
-            slot_id=slot_id,
-            model_name=req.model_name,
-            adapter_type=req.adapter_type,
-            adapter_target=req.adapter_target or f"internal://mock-phone/{slot_id}",
-            physical_size_mm=size,
-            screen_resolution=req.screen_resolution,
-            pose=pose,
-            safe_margin_mm=req.safe_margin_mm,
-            calibration_points=cal,
-            pose_drifted=req.pose_drifted if req.pose_drifted is not None else False,
-            mock_mode=req.mock_mode,
-        )
+        station = self.stations.get(slot_id, req.station_mm)
+        data = req.model_dump(exclude_none=True)
+        data["slot_id"] = slot_id
+        data["station_mm"] = station
+        data["adapter_target"] = req.adapter_target or f"internal://mock-phone/{slot_id}"
+        if req.profile_id is not None:
+            if station is None:
+                raise ValueError("A profiled phone requires station_mm")
+            data.update(mounted_profile(self.rack_config.device_profiles, req.profile_id, station))
+        elif req.pose is None and req.calibration_points is not None:
+            data["pose"], data["physical_size_mm"] = calibration_to_body(
+                req.calibration_points, req.physical_size_mm[2], (0, 0, 0, 0)
+            )
+        elif req.pose is None and station is not None:
+            data["pose"] = station_to_pose(station, req.physical_size_mm)
+        elif req.pose is None:
+            raise ValueError("Either pose or calibration_points must be provided")
+        slot = _slot_from_config(SlotConfig.model_validate(data))
+        slot.mock_mode = req.mock_mode
+        slot.pose_drifted = bool(req.pose_drifted)
+        if req.calibration_points is not None and not req.profile_id:
+            slot.calibration_points = req.calibration_points
         self.slots[slot_id] = slot
+        if station is not None:
+            self.stations[slot_id] = station
         self.power_slots.setdefault(
             slot_id,
             PowerSlotState(slot_id=slot_id, temp_c=self.ambient_temp_c + 2.0),
@@ -147,45 +128,33 @@ class WorldState:
         return slot
 
     def patch_slot(self, slot_id: str, req: SlotPatchRequest) -> SlotState:
-        slot = self.slots.get(slot_id)
-        if slot is None:
-            raise KeyError(slot_id)
+        slot = self.slots[slot_id]
+        data = req.model_dump(exclude_none=True)
+        if req.profile_id is not None:
+            if slot.station_mm is None:
+                raise ValueError("A profiled phone requires station_mm")
+            if any((req.pose, req.physical_size_mm, req.screen_resolution, req.calibration_points)):
+                raise ValueError("A profile change determines its own dimensions and calibration")
+            data.update(mounted_profile(
+                self.rack_config.device_profiles, req.profile_id, slot.station_mm
+            ))
+            data["pose_drifted"] = False
+        elif req.calibration_points is not None and req.pose is None:
+            size = req.physical_size_mm or slot.physical_size_mm
+            data["pose"], data["physical_size_mm"] = calibration_to_body(
+                req.calibration_points, size[2], slot.bezel_mm
+            )
+        elif req.physical_size_mm and slot.station_mm and not req.pose:
+            data["pose"] = station_to_pose(slot.station_mm, req.physical_size_mm)
 
-        size = req.physical_size_mm if req.physical_size_mm is not None else slot.physical_size_mm
-        res = req.screen_resolution if req.screen_resolution is not None else slot.screen_resolution
-        pose = req.pose if req.pose is not None else slot.pose
-        cal = slot.calibration_points
-
-        if req.calibration_points is not None:
-            cal = req.calibration_points
-            if req.pose is None:
-                center, yaw_deg, w_mm, h_mm = corners_to_pose(cal.physical_mm)
-                pose = SlotPose(center_mm=center, yaw_deg=yaw_deg)
-                size = (w_mm, h_mm, size[2])
-        elif req.pose is not None or req.physical_size_mm is not None or req.screen_resolution is not None:
-            cal = build_calibration_points(pose, size, res)
-
-        if req.pose_drifted is not None:
-            pose_drifted = req.pose_drifted
-        elif req.pose is not None or req.calibration_points is not None:
-            pose_drifted = False
-        else:
-            pose_drifted = slot.pose_drifted
-
-        updated = slot.model_copy(
-            update={
-                "model_name": req.model_name if req.model_name is not None else slot.model_name,
-                "adapter_type": req.adapter_type if req.adapter_type is not None else slot.adapter_type,
-                "adapter_target": req.adapter_target if req.adapter_target is not None else slot.adapter_target,
-                "physical_size_mm": size,
-                "screen_resolution": res,
-                "pose": pose,
-                "safe_margin_mm": req.safe_margin_mm if req.safe_margin_mm is not None else slot.safe_margin_mm,
-                "calibration_points": cal,
-                "pose_drifted": pose_drifted,
-                "mock_mode": req.mock_mode if req.mock_mode is not None else slot.mock_mode,
-            }
-        )
+        if "pose" in data or req.calibration_points is not None:
+            data.setdefault("pose_drifted", False)
+        updated = SlotState.model_validate({**slot.model_dump(), **data})
+        if any(key in data for key in ("pose", "physical_size_mm", "screen_resolution")):
+            cal = build_calibration_points(
+                updated.pose, updated.physical_size_mm, updated.screen_resolution, updated.bezel_mm
+            )
+            updated.calibration_points = req.calibration_points or cal
         self.slots[slot_id] = updated
         return updated
 
@@ -194,30 +163,10 @@ class WorldState:
         self.power_slots.pop(slot_id, None)
         return removed is not None
 
-    def drag_slot_pose(
-        self,
-        slot_id: str,
-        center_mm: tuple[float, float],
-        yaw_deg: float,
-    ) -> SlotState | None:
-        slot = self.slots.get(slot_id)
-        if slot is None:
-            return None
-        updated = slot.model_copy(
-            update={
-                "pose": SlotPose(center_mm=center_mm, yaw_deg=yaw_deg),
-                "pose_drifted": True,
-            }
-        )
-        self.slots[slot_id] = updated
-        return updated
-
     def export_phones_yaml(self) -> str:
         phones_dict: dict[str, Any] = {}
         for slot in self.slots.values():
-            cal = build_calibration_points(
-                slot.pose, slot.physical_size_mm, slot.screen_resolution
-            )
+            cal = slot.calibration_points
             phones_dict[slot.slot_id] = {
                 "screen_resolution": list(slot.screen_resolution),
                 "calibration_points": {
@@ -244,7 +193,8 @@ class WorldState:
         return updated
 
     def step_power_thermal(self, dt_sec: float = 1.0) -> None:
-        cooling = max(0.2, self.fan_rpm / 1800.0) * 0.05 * dt_sec
+        # V1 cools passively at zero RPM. Older racks can still specify a fan.
+        cooling = max(0.01, 0.05 * self.fan_rpm / 1800.0) * dt_sec
         for slot_id, pstate in list(self.power_slots.items()):
             battery = pstate.battery_pct
             temp = pstate.temp_c
@@ -279,21 +229,14 @@ class WorldState:
             },
             "gantry": self.gantry.model_dump(),
             "grbl_connected": self.grbl_connected,
+            "device_profiles": {
+                key: p.model_name for key, p in self.rack_config.device_profiles.items()
+            },
+            "stations": {
+                cfg.slot_id: cfg.profile_id for cfg in self.rack_config.slots if cfg.station_mm
+            },
             "slots": [s.model_dump() for s in self.slots.values()],
             "cameras": {cid: cam.model_dump() for cid, cam in self.cameras.items()},
             "power": self.get_power_summary().model_dump(),
             "faults": self.faults.model_dump(),
         }
-
-    @staticmethod
-    def _resolve_pose_and_size(
-        pose: SlotPose | None,
-        size: tuple[float, float, float],
-        cal: Any,
-    ) -> tuple[SlotPose, tuple[float, float, float]]:
-        if pose is not None:
-            return pose, size
-        if cal is not None:
-            center, yaw_deg, w_mm, h_mm = corners_to_pose(cal.physical_mm)
-            return SlotPose(center_mm=center, yaw_deg=yaw_deg), (w_mm, h_mm, size[2])
-        raise ValueError("Either pose or calibration_points must be provided")

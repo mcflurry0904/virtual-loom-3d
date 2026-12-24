@@ -3,11 +3,9 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { cameraMounts, frameDimensions, type CameraMounts } from "./Frame";
 import { Studio } from "./Studio";
 import type { CameraConfig, GantryState, SlotState, WorkArea } from "../types/protocol";
+import { CogOverlayManager } from "./CogOverlayManager";
 import { GantryBuilder } from "./GantryBuilder";
 import { PhoneSlotMesh } from "./PhoneSlotMesh";
-
-export type PoseDraggedCallback = (slotId: string, centerMm: [number, number], yawDeg: number) => void;
-export type SlotSelectedCallback = (slotId: string | null) => void;
 
 export interface CameraRigHook {
   renderTick(
@@ -20,7 +18,9 @@ export interface CameraRigHook {
   dispose(): void;
 }
 
-export type StageView = "overview" | "top" | "iso" | "tool" | "controller" | "fans" | "sentry";
+export type StageView = "top" | "iso" | "tool" | "controller" | "wiring" | "sentry";
+
+const VIEW_DISTANCE = 1800;
 
 export class LoomStage {
   private readonly container: HTMLElement;
@@ -30,14 +30,16 @@ export class LoomStage {
   private readonly studio: Studio;
   private area: WorkArea = { x_min: 0, x_max: 400, y_min: 0, y_max: 400 };
   private geometryKey: string;
-  private view: StageView = "overview";
+  private view: StageView = "iso";
   private viewWidth = 1;
   private viewHeight = 1;
   private readonly controls: OrbitControls;
   private readonly resizeObserver: ResizeObserver;
 
   private gantryBuilder: GantryBuilder;
+  private cog: CogOverlayManager;
   private readonly slotMeshes = new Map<string, PhoneSlotMesh>();
+  private activeSlot?: string | null;
   private latestGantry: GantryState = {
     x_mm: 0,
     y_mm: 0,
@@ -47,21 +49,7 @@ export class LoomStage {
   };
 
   private cameraRig: CameraRigHook | null = null;
-  private dragEnabled = false;
-  private draggingSlotId: string | null = null;
-  private dragStartWorld = new THREE.Vector3();
-  private dragStartCenter: [number, number] = [0, 0];
-  private dragStartYaw = 0;
-  private dragStartClientX = 0;
-  private lastDragEmitMs = 0;
-
-  private readonly raycaster = new THREE.Raycaster();
-  private readonly groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-  private onPoseDragged: PoseDraggedCallback | null = null;
-  private onSlotSelected: SlotSelectedCallback | null = null;
-
   private rafId = 0;
-  private lastFrameMs = performance.now();
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -88,17 +76,13 @@ export class LoomStage {
     this.gantryBuilder = new GantryBuilder(this.area);
     this.geometryKey = this.modelKey(this.area);
     this.scene.add(this.gantryBuilder.root);
+    this.cog = this.loadHardware();
     this.studio.setArea(this.area);
     this.renderer.shadowMap.needsUpdate = true;
-    this.setView("overview");
+    this.setView("iso");
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
-
-    const dom = this.renderer.domElement;
-    dom.addEventListener("pointerdown", this.handlePointerDown);
-    window.addEventListener("pointermove", this.handlePointerMove);
-    window.addEventListener("pointerup", this.handlePointerUp);
 
     this.rafId = requestAnimationFrame(this.animate);
   }
@@ -107,14 +91,15 @@ export class LoomStage {
     this.cameraRig = rig;
   }
 
-  public setCallbacks(onDragged: PoseDraggedCallback, onSelected: SlotSelectedCallback): void {
-    this.onPoseDragged = onDragged;
-    this.onSlotSelected = onSelected;
-  }
-
-  public setDragEnabled(enabled: boolean): void {
-    this.dragEnabled = enabled;
-    this.controls.enabled = !enabled;
+  private loadHardware(): CogOverlayManager {
+    const cog = new CogOverlayManager(this.gantryBuilder, this.slotMeshes);
+    void cog.load().then(() => {
+      if (this.cog !== cog) return;
+      this.renderer.shadowMap.needsUpdate = true;
+      this.updateTool();
+      if (this.camera.zoom === 1) this.setView(this.view);
+    });
+    return cog;
   }
 
   private modelKey(wa: WorkArea, cameras?: Record<string, CameraConfig>) {
@@ -124,24 +109,27 @@ export class LoomStage {
   public setWorkArea(wa: WorkArea, cameras?: Record<string, CameraConfig>): void {
     const key = this.modelKey(wa, cameras);
     if (key === this.geometryKey) return;
+    const next = new GantryBuilder(wa, cameras);
+    this.cog.dispose();
+    for (const phone of this.slotMeshes.values()) this.scene.add(phone.group);
     this.scene.remove(this.gantryBuilder.root);
     this.gantryBuilder.dispose();
     this.area = wa;
     this.geometryKey = key;
-    this.gantryBuilder = new GantryBuilder(wa, cameras);
+    this.gantryBuilder = next;
+    this.cog = this.loadHardware();
     this.scene.add(this.gantryBuilder.root);
     this.studio.setArea(wa);
     this.renderer.shadowMap.needsUpdate = true;
-    this.setView("overview");
+    this.setView("iso");
   }
 
   public syncSlots(slots: SlotState[]): void {
-    this.gantryBuilder.syncStops(slots);
     this.renderer.shadowMap.needsUpdate = true;
     const incomingIds = new Set(slots.map((s) => s.slot_id));
     for (const [id, mesh] of this.slotMeshes.entries()) {
       if (!incomingIds.has(id)) {
-        this.scene.remove(mesh.group);
+        mesh.group.removeFromParent();
         mesh.dispose();
         this.slotMeshes.delete(id);
       }
@@ -156,12 +144,8 @@ export class LoomStage {
         this.scene.add(mesh.group);
       }
     }
-  }
-
-  public selectSlot(slotId: string | null): void {
-    for (const [id, mesh] of this.slotMeshes.entries()) {
-      mesh.setSelected(id === slotId);
-    }
+    this.cog.sync();
+    this.updateTool();
   }
 
   public applyStateTick(gantry: GantryState, activeSlot?: string | null): void {
@@ -177,16 +161,18 @@ export class LoomStage {
       this.renderer.shadowMap.needsUpdate = true;
     }
     this.latestGantry = gantry;
-    const thickness = activeSlot ? this.slotMeshes.get(activeSlot)?.slot.physical_size_mm[2] : undefined;
-    this.gantryBuilder.updatePose(gantry.x_mm, gantry.y_mm, gantry.z_down, thickness);
+    this.activeSlot = activeSlot;
+    this.updateTool();
+  }
+
+  private updateTool(): void {
+    const gantry = this.latestGantry;
+    const height = this.activeSlot ? this.slotMeshes.get(this.activeSlot)?.screenHeight : undefined;
+    this.gantryBuilder.updatePose(gantry.x_mm, gantry.y_mm, gantry.z_down, height);
   }
 
   public applyMockTouch(slotId: string, action: "down" | "move" | "up", u: number, v: number): void {
     this.slotMeshes.get(slotId)?.applyTouch(action, u, v);
-  }
-
-  public setFanRpm(rpm: number): void {
-    this.gantryBuilder.setFanRpm(rpm);
   }
 
   public clearTrails(): void {
@@ -198,46 +184,45 @@ export class LoomStage {
     const { cx, cz, left, right, front, back } = frameDimensions(this.area);
     const { x_mm, y_mm } = this.latestGantry;
     const target = new THREE.Vector3(cx, 0, cz);
-    const direction = new THREE.Vector3(0.87, 0.79, 1);
+    const direction = new THREE.Vector3(1, 1, 1);
     const boom = new THREE.Box3().setFromObject(this.gantryBuilder.sentry);
-    // Let the workbed be read like the machine's XY drawing in plan view.
-    this.gantryBuilder.sentry.visible = view !== "top";
-    this.renderer.shadowMap.needsUpdate = true;
+    // Section the orbit view at the edge of the inspection volume. The two
+    // optical cameras always render the complete, unchanged assembly.
+    this.camera.near = view === "tool" ? VIEW_DISTANCE - 210 : view === "top" ? VIEW_DISTANCE - 215 : 1;
     this.controls.enableDamping = false;
     this.controls.update();
     this.controls.enableDamping = true;
     this.camera.zoom = 1;
     if (view === "tool") {
-      target.set(x_mm, 98, y_mm - 10);
-      direction.set(0.57, 0.33, 1);
-      this.viewWidth = 185;
+      target.set(x_mm, 104, y_mm + 8);
+      direction.set(1, 0.18, 0.74);
+      this.viewWidth = 190;
       this.viewHeight = 225;
     } else if (view === "controller") {
-      target.set(right + 35, -47, this.area.y_max - 130);
-      direction.set(1, 0.32, 0.55);
-      this.viewWidth = 235;
-      this.viewHeight = 213;
-    } else if (view === "fans") {
-      target.set(cx, -57, front - 95);
-      direction.set(0.12, -1, 0.55);
-      this.viewWidth = right - left + 50;
-      this.viewHeight = 255;
+      target.set(right - 100, -75, front - 84);
+      direction.set(-0.78, 0.35, 1);
+      this.viewWidth = 280;
+      this.viewHeight = 185;
+    } else if (view === "wiring") {
+      target.set(cx + 15, -50, cz + 10);
+      direction.set(-0.28, -1, -1.07);
+      this.viewWidth = right - left + 155;
+      this.viewHeight = front - back + 120;
     } else if (view === "sentry") {
-      this.gantryBuilder.sentry.getObjectByName("Sentry optics")!.getWorldPosition(target);
-      target.y += 30;
+      const [x, z, height] = this.gantryBuilder.mounts.position;
+      target.set(x, height + 30, z);
       direction.set(0.8, -0.58, 1);
       this.viewWidth = this.viewHeight = 130;
     } else {
-      if (view === "iso") direction.set(1, 1, 1);
       if (view === "top") direction.set(0, 1, 0.00001);
       // Project the motion envelope and the much narrower boom separately.
       // The fit stays stable as the carriage moves to any corner of the work area.
       const envelope = [
-        new THREE.Box3(new THREE.Vector3(left - 22, -120, back - 38),
-          new THREE.Vector3(right + 23, 170, front + 12)),
-        new THREE.Box3(new THREE.Vector3(right + 10, -106, this.area.y_max - 220),
-          new THREE.Vector3(right + 62, 13, this.area.y_max - 40)),
+        new THREE.Box3(new THREE.Vector3(left - 90, -120, back - 28),
+          new THREE.Vector3(right + 90, 190, front + 20)),
       ];
+      const frame = this.cog.frameBounds;
+      if (frame) envelope.push(frame);
       if (view !== "top") envelope.push(boom);
       const rotation = new THREE.Matrix4().lookAt(direction, new THREE.Vector3(), this.camera.up);
       const toView = rotation.clone().transpose();
@@ -248,7 +233,7 @@ export class LoomStage {
       bounds.getCenter(target).applyMatrix4(rotation);
     }
     this.controls.target.copy(target);
-    this.camera.position.copy(target).addScaledVector(direction.normalize(), 1800);
+    this.camera.position.copy(target).addScaledVector(direction.normalize(), VIEW_DISTANCE);
     this.controls.update();
     this.handleResize();
   }
@@ -267,99 +252,13 @@ export class LoomStage {
     this.renderer.setSize(w, h);
   }
 
-  private getPointerNdc(e: PointerEvent): THREE.Vector2 {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    return new THREE.Vector2(
-      ((e.clientX - rect.left) / rect.width) * 2 - 1,
-      -((e.clientY - rect.top) / rect.height) * 2 + 1
-    );
-  }
-
-  private handlePointerDown = (e: PointerEvent): void => {
-    if (!this.dragEnabled) return;
-    this.raycaster.setFromCamera(this.getPointerNdc(e), this.camera);
-    const targets: THREE.Object3D[] = [];
-    for (const m of this.slotMeshes.values()) targets.push(m.group);
-    const hits = this.raycaster.intersectObjects(targets, true);
-    if (hits.length === 0) {
-      this.selectSlot(null);
-      this.onSlotSelected?.(null);
-      return;
-    }
-    const slotId = hits[0].object.userData.slotId as string | undefined;
-    if (!slotId) return;
-    const slotMesh = this.slotMeshes.get(slotId);
-    if (!slotMesh) return;
-
-    this.selectSlot(slotId);
-    this.onSlotSelected?.(slotId);
-    this.draggingSlotId = slotId;
-    this.dragStartCenter = [...slotMesh.slot.pose.center_mm];
-    this.dragStartYaw = slotMesh.slot.pose.yaw_deg;
-    this.dragStartClientX = e.clientX;
-    this.raycaster.ray.intersectPlane(this.groundPlane, this.dragStartWorld);
-  };
-
-  private handlePointerMove = (e: PointerEvent): void => {
-    if (!this.dragEnabled || !this.draggingSlotId) return;
-    const slotMesh = this.slotMeshes.get(this.draggingSlotId);
-    if (!slotMesh) return;
-
-    let nextCenter: [number, number] = [...this.dragStartCenter];
-    let nextYaw = this.dragStartYaw;
-
-    if (e.shiftKey) {
-      nextYaw = Math.round((this.dragStartYaw + (e.clientX - this.dragStartClientX) * 0.4) * 10) / 10;
-    } else {
-      this.raycaster.setFromCamera(this.getPointerNdc(e), this.camera);
-      const hitPt = new THREE.Vector3();
-      if (this.raycaster.ray.intersectPlane(this.groundPlane, hitPt)) {
-        nextCenter = [
-          Math.round((this.dragStartCenter[0] + hitPt.x - this.dragStartWorld.x) * 10) / 10,
-          Math.round((this.dragStartCenter[1] + hitPt.z - this.dragStartWorld.z) * 10) / 10,
-        ];
-      }
-    }
-
-    this.renderer.shadowMap.needsUpdate = true;
-    slotMesh.syncSlot({
-      ...slotMesh.slot,
-      pose: { center_mm: nextCenter, yaw_deg: nextYaw },
-      pose_drifted: true,
-    });
-
-    const now = performance.now();
-    if (now - this.lastDragEmitMs > 40) {
-      this.lastDragEmitMs = now;
-      this.onPoseDragged?.(this.draggingSlotId, nextCenter, nextYaw);
-    }
-  };
-
-  private handlePointerUp = (): void => {
-    if (!this.draggingSlotId) return;
-    const slotMesh = this.slotMeshes.get(this.draggingSlotId);
-    if (slotMesh) {
-      this.onPoseDragged?.(
-        this.draggingSlotId,
-        slotMesh.slot.pose.center_mm,
-        slotMesh.slot.pose.yaw_deg
-      );
-    }
-    this.draggingSlotId = null;
-  };
-
   private animate = (): void => {
     this.rafId = requestAnimationFrame(this.animate);
     const now = performance.now();
-    const dt = (now - this.lastFrameMs) / 1000;
-    this.lastFrameMs = now;
-
-    this.gantryBuilder.updateFans(dt);
     this.controls.update();
-    // Restore the boom as soon as the operator orbits out of the overhead view.
-    if (!this.gantryBuilder.sentry.visible && this.controls.getPolarAngle() > 0.1) {
-      this.gantryBuilder.sentry.visible = true;
-      this.renderer.shadowMap.needsUpdate = true;
+    if (this.view === "top" && this.camera.near > 1 && this.controls.getPolarAngle() > 0.1) {
+      this.camera.near = 1;
+      this.camera.updateProjectionMatrix();
     }
     this.renderer.render(this.scene, this.camera);
     this.cameraRig?.renderTick(this.renderer, this.scene, this.latestGantry, now, this.gantryBuilder.mounts);
@@ -369,10 +268,8 @@ export class LoomStage {
     cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
     const dom = this.renderer.domElement;
-    dom.removeEventListener("pointerdown", this.handlePointerDown);
-    window.removeEventListener("pointermove", this.handlePointerMove);
-    window.removeEventListener("pointerup", this.handlePointerUp);
     this.cameraRig?.dispose();
+    this.cog.dispose();
     for (const mesh of this.slotMeshes.values()) mesh.dispose();
     this.controls.dispose();
     this.gantryBuilder.dispose();

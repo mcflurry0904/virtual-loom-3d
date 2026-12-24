@@ -40,7 +40,7 @@ export class VirtualCameraRig implements CameraRigHook {
         role: "overhead_sentry",
         resolution: [640, 360],
         fps: 10,
-        fov_deg: 55,
+        fov_deg: 60,
         position_mm: [200, 200, 460],
         look_at_mm: [200, 200, 0],
         glare_enabled: false,
@@ -51,7 +51,7 @@ export class VirtualCameraRig implements CameraRigHook {
         resolution: [480, 270],
         fps: 15,
         fov_deg: 60,
-        offset_from_head_mm: [0, -35, 110],
+        offset_from_head_mm: [0, 45.20386416120654, 78],
         glare_enabled: false,
         noise_level: 0,
       }),
@@ -93,6 +93,9 @@ export class VirtualCameraRig implements CameraRigHook {
   ): CameraStreamState {
     const [rw, rh] = config.resolution;
     const camera = new THREE.PerspectiveCamera(config.fov_deg, rw / Math.max(1, rh), 5, 2500);
+    // Physical hardware including all cables shares layer 0. Only the
+    // inspection overlays (traces, studio footprint) live on layer 1.
+    camera.layers.set(0);
     // Critical: prevent gimbal lock and horizontal X mirroring when looking straight down
     camera.up.set(0, 0, -1);
 
@@ -158,7 +161,7 @@ export class VirtualCameraRig implements CameraRigHook {
     } else {
       const off = mounts.handOffset;
       s.camera.position.set(gantry.x_mm + off[0], off[2], gantry.y_mm + off[1]);
-      s.camera.lookAt(gantry.x_mm, 0, gantry.y_mm);
+      s.camera.lookAt(gantry.x_mm, mounts.handTargetHeight, gantry.y_mm);
     }
 
     // Restore the main target immediately. The GPU can finish the copy in

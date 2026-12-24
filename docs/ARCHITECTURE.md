@@ -55,9 +55,12 @@
 前端强行把 **3D 渲染层** 和 **React UI 层** 切开：
 
 - **`src/scene/`（纯原生 Three.js，零 React 依赖）**：
-  - `LoomStage.ts`：管理 `WebGLRenderer`、主视口 `OrbitControls`、灯光、刻度网格、60Hz 渲染循环与拖拽交互（`TransformControls` 或自定义平面射线拖拽）。
+  - `LoomStage.ts`：管理 `WebGLRenderer`、主视口 `OrbitControls`、灯光和独立于 React 的逐帧场景更新。
   - `GantryBuilder.ts`：根据 `machine.yaml` 参数生成 2020 铝型材外框、Y 轴横梁、X 轴滑块、Z 轴压头与运动尾迹线。
-  - `PhoneSlotMesh.ts`：生成单台手机的机身、屏幕网格、边框高亮和视频/画布贴图（`CanvasTexture`）。
+  - `PhoneSlotMesh.ts`：生成单台手机的机身、屏幕网格、边框与切口和视频/画布贴图（`CanvasTexture`）。
+  - `CogOverlayManager.ts` 并行读取 v2 GLB。机架、滑车与固定工位各有独立父节点。手机与活动钳口是同级节点，共用工位局部坐标。`CogHardware.ts` 依据装配面安装标准件，多个实例共享几何与描边。
+  - `CableHarnessManager.ts` 按 `wiring` 的参考位姿、切点和运动系数生成折返扁线。滑动时只改预分配的顶点坐标。电机和哨兵线固定，手机换型时按实际底口调整充电线。所有线束都在双相机可见的第 0 层。
+  - `OpenElectronics.ts` 以挂架为父节点布置上下两层电控模组。`CoreXY.ts` 从 `drivetrain` 读取轴心、导轨长度和带平面，校验打印角座位置及轮组规格。
   - `VirtualCameraRig.ts`：管理 `sentry` 和 `hand` 两台离屏渲染相机，按配置 FPS 渲染到离屏目标、压缩为 JPEG 并经 WebSocket 发回后端。
 - **`src/components/`（极简白底 React 面板）**：
   - `TopBar.tsx`：高度 44px，显示连接态、龙门坐标（节流展示）、相机预览开关。
@@ -75,6 +78,7 @@ virtual-loom-3d/
 ├── ANTIGRAVITY_PROMPT.md
 ├── .gitignore
 ├── config/
+│   ├── device_profiles.yaml
 │   ├── virtual_rack.yaml
 │   └── machine.yaml
 ├── docs/
@@ -107,6 +111,7 @@ virtual-loom-3d/
 │   │   │   ├── slots.py
 │   │   │   ├── power.py
 │   │   │   ├── cameras.py
+│   │   │   ├── cog.py             # 可选的实装件清单和 GLB，只读
 │   │   │   ├── faults.py
 │   │   │   ├── stage_ws.py
 │   │   │   └── mock_phone.py     # 托管假手机 HTML/JS 页面与 /ws/mock-phone/{slot_id}
@@ -138,6 +143,10 @@ virtual-loom-3d/
         ├── scene/
         │   ├── LoomStage.ts
         │   ├── GantryBuilder.ts
+        │   ├── CogOverlayManager.ts
+        │   ├── CogHardware.ts
+        │   ├── CableHarnessManager.ts
+        │   ├── OpenElectronics.ts
         │   ├── PhoneSlotMesh.ts
         │   └── VirtualCameraRig.ts
         └── components/

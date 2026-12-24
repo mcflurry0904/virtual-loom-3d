@@ -35,11 +35,15 @@ def serve(
         str | None,
         typer.Option("--preset", "-p", help="Preset name under config/presets/ (e.g. matrix_8)"),
     ] = None,
+    cog_twin_dir: Annotated[
+        Path | None,
+        typer.Option("--cog-twin-dir", help="Read-only loom-cog export containing manifest.json"),
+    ] = None,
 ) -> None:
     """Start the virtual GRBL TCP server and HTTP/WebSocket daemon."""
     resolved = _resolve_cli_config(config, preset)
     rack_cfg, machine_cfg = load_virtual_rack_config(resolved)
-    fastapi_app = create_app(rack_cfg, machine_cfg)
+    fastapi_app = create_app(rack_cfg, machine_cfg, cog_twin_dir=cog_twin_dir)
     dist_dir = getattr(fastapi_app.state, "frontend_dist_dir", None)
     if dist_dir is not None:
         typer.echo(

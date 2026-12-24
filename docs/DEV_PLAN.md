@@ -23,7 +23,7 @@
 - 实现 `camera_hub.py`、`stage_bus.py`、全部 `routes/*.py`、`app.py`、`cli.py`。
 - 验证内容：
   - `/api/slots`（含 `PUT` upsert 与 `/export-phones-yaml`）、`/api/power`、`/api/cameras`（含 `snapshot.jpg`、`stream.mjpg` 与 `X-Loom-Gantry-Pos` 头）、`/api/faults`。
-  - `/ws/stage` 首次连接推送 `world_init`、60Hz 推送 `state_tick`、接收 `slot_pose_dragged`（只改物理真值，置 `pose_drifted=true`）、接收 20B 帧头二进制 JPEG 并更新 `CameraHub`。
+  - `/ws/stage` 首次连接推送 `world_init`、60Hz 推送 `state_tick`、接收 20B 帧头二进制 JPEG 并更新 `CameraHub`。
   - `/mock-phone/{slot_id}` 独立假手机页面可访问并可实时响应触控。
 - 验收：`pytest backend/tests/` 全部通过，`ruff` 和 `mypy` 0 报错。
 
@@ -34,9 +34,9 @@
   - 按后端 `world_init` 动态生成手机网格，并用离屏 2D Canvas 绘制白底靶纸 / 信息流贴图，实时反映触控落点和滑动轨迹。
 - 验收：`npm run typecheck` 和 `npm run build` 0 报错；打开浏览器连接后端后，通过测试脚本发 G-code 能看见 3D 龙门按真实速度飞向手机并点出红色落点/蓝色弧线。
 
-## Milestone 4：双虚拟相机离屏抓帧、视口拖歪手机与全部侧边栏 Tab
+## Milestone 4：双虚拟相机离屏抓帧、固定工位换机与全部侧边栏 Tab
 - 实现 `VirtualCameraRig.ts`：配置 `sentry` 和 `hand` 两台 `PerspectiveCamera`，离屏渲染为 JPEG，打包 20 字节二进制帧头通过 `/ws/stage` 发给后端。
-- 实现视口内直接鼠标拖拽手机平移/旋转，发送 `slot_pose_dragged` 并标出“已偏离标定”。
+- 由槽位面板选择机型，重算显示区标定并更新对应夹具。
 - 补齐 4 个侧边栏 Tab（槽位增删改 + 导出 YAML、G-code 实时日志、电源温度控制、故障注入开关）和右上角 `CameraPreviewDock`。
 - 验收：用 `curl` 访问 `http://127.0.0.1:8770/api/cameras/sentry/snapshot.jpg` 和 `hand/snapshot.jpg` 能拿到真实的 3D 场景渲染图，且响应头带有 `X-Loom-Gantry-Pos`。
 

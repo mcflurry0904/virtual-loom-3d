@@ -20,6 +20,8 @@
   },
   "gantry": {"x_mm": 0.0, "y_mm": 0.0, "z_down": false, "feedrate": 0.0, "status": "Idle"},
   "grbl_connected": false,
+  "device_profiles": {"iphone_16_pro": "iPhone 16 Pro"},
+  "stations": {"phone_01": "iphone_16_pro"},
   "slots": [],
   "cameras": {},
   "power": {},
@@ -76,16 +78,7 @@
 
 ### 1.2 前端 -> 后端（JSON 消息）
 
-#### 3D 视口鼠标拖拽槽位（`slot_pose_dragged`）
-只更新 `virtual-loom-3d` 内部的物理真值并置 `pose_drifted = true`，不通知 `loom-gateway`：
-```json
-{
-  "type": "slot_pose_dragged",
-  "slot_id": "phone_01",
-  "center_mm": [58.5, 101.0],
-  "yaw_deg": 4.2
-}
-```
+`mock_mode_change` 切换模拟屏幕模式，`emergency_stop` 触发急停。机型变更经 HTTP `PATCH /api/slots/{slot_id}` 提交 `profile_id`，随后通过 `slots_updated` 广播。
 
 ### 1.3 双向二进制帧协议（Binary Frame）
 
@@ -144,3 +137,14 @@ class DeviceAdapter(Protocol):
   - `adapter_type = "android_emulator"`，配置项支持 `adb_serial`、`scrcpy_port` 或 `grpc_endpoint`。
   - 明确注释并禁止调用 `adb shell input`；实际触控注入走连续坐标流协议（`scrcpy` control socket 或 Android Emulator gRPC `sendTouch`）。
   - Phase 1/2 若未启动外部模拟器进程，调用 `start()` 时优雅降级并输出明确日志，不影响主程序启动。
+
+---
+
+## 3. Cog 只读模型接口（HTTP `:8770`）
+
+| 请求 | 响应 |
+| :--- | :--- |
+| `GET /api/cog/manifest` | HTTP 200。保留上游 JSON 字段并添加 `"available": true`。缺失或暂时无法解析时返回 `{"available": false, "parts": []}`。 |
+| `GET /api/cog/assets/{filename}` | 仅提供导出根目录内的单个 `.glb` 文件，类型为 `model/gltf-binary`。非法文件名为 400，文件不存在或解析后越界为 404。 |
+
+两种响应均使用 `Cache-Control: no-cache`。刷新页面后重新请求 v2.0.0 清单与模型。导出使用毫米和 Three.js Y 向上坐标。`slot.stations` 按 `slot_id` 确定固定底座，`clamp_kinematics` 以机身尺寸计算钳口的绝对局部位置。

@@ -45,6 +45,7 @@ class TouchRouter:
                 slot.screen_resolution,
                 x_mm,
                 y_mm,
+                slot.bezel_mm,
             )
             if uv is not None:
                 hit_slot_id = slot.slot_id

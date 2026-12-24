@@ -25,13 +25,13 @@ export function App() {
   const rigRef = useRef<VirtualCameraRig | null>(null);
 
   const [wsConnected, setWsConnected] = useState(false);
-  const [dragEnabled, setDragEnabled] = useState(false);
+  const [profiles, setProfiles] = useState<Record<string, string>>({});
+  const [stations, setStations] = useState<Record<string, string>>({});
   const [cameraDockOpen, setCameraDockOpen] = useState(false);
   const [slots, setSlots] = useState<SlotState[]>([]);
-  const [selectedSlotId, setSelectedSlotId] = useState<string | null>(null);
   const [cameras, setCameras] = useState<Record<string, CameraConfig>>({});
   const [power, setPower] = useState<PowerSummary>({
-    fan_rpm: 1800,
+    fan_rpm: 0,
     ambient_temp_c: 26,
     slots: {},
   });
@@ -49,17 +49,6 @@ export function App() {
       cameraDockRef.current?.updatePreview(camId, url);
     });
     rigRef.current = rig;
-    stage.setCallbacks(
-      (slotId, centerMm, yawDeg) => {
-        stageSocket.sendJson({
-          type: "slot_pose_dragged",
-          slot_id: slotId,
-          center_mm: centerMm,
-          yaw_deg: yawDeg,
-        });
-      },
-      (slotId) => setSelectedSlotId(slotId)
-    );
   }, []);
 
   useEffect(() => {
@@ -78,10 +67,11 @@ export function App() {
         stageRef.current?.setWorkArea(msg.machine.work_area_mm, msg.cameras);
         stageRef.current?.syncSlots(msg.slots);
         stageRef.current?.applyStateTick(msg.gantry);
-        stageRef.current?.setFanRpm(msg.power.fan_rpm);
         rigRef.current?.updateConfigs(msg.cameras);
         stageRef.current?.setCameraRig(rigRef.current);
         setSlots(msg.slots);
+        setProfiles(msg.device_profiles);
+        setStations(msg.stations);
         setCameras(msg.cameras);
         setPower(msg.power);
         setFaults(msg.faults);
@@ -89,7 +79,6 @@ export function App() {
         stageRef.current?.syncSlots(msg.slots);
         setSlots(msg.slots);
       } else if (msg.type === "power_tick") {
-        stageRef.current?.setFanRpm(msg.fan_rpm);
         setPower({ fan_rpm: msg.fan_rpm, ambient_temp_c: msg.ambient_temp_c, slots: msg.slots });
       } else if (msg.type === "camera_config_updated") {
         setCameras((prev) => {
@@ -114,16 +103,7 @@ export function App() {
 
   const renderTab = (tab: SidebarTabId) => {
     if (tab === "slots") {
-      return (
-        <SlotsTab
-          slots={slots}
-          selectedSlotId={selectedSlotId}
-          onSelectSlot={(id) => {
-            setSelectedSlotId(id);
-            stageRef.current?.selectSlot(id);
-          }}
-        />
-      );
+      return <SlotsTab slots={slots} profiles={profiles} stations={stations} />;
     }
     if (tab === "logs") {
       return <LogsTab logs={logs} onClear={() => setLogs([])} />;
@@ -144,11 +124,7 @@ export function App() {
         onEmergencyStop={() => stageSocket.sendJson({ type: "emergency_stop" })}
       />
       <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
-        <StageViewport
-          onStageReady={handleStageReady}
-          dragEnabled={dragEnabled}
-          onToggleDrag={() => setDragEnabled((v) => !v)}
-        >
+        <StageViewport onStageReady={handleStageReady}>
           <CameraPreviewDock ref={cameraDockRef} open={cameraDockOpen} cameras={cameras} />
         </StageViewport>
         <RightSidebar renderTab={renderTab} />

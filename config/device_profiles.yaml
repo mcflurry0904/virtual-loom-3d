@@ -1,0 +1,33 @@
+# 边框顺序为上、右、下、左，单位为 mm。
+iphone_16_pro:
+  model_name: iPhone 16 Pro
+  body_size_mm: [71.5, 149.6, 8.25]
+  bezel_mm: [1.44, 1.44, 1.44, 1.44]
+  corner_radius_mm: 9.0
+  screen_resolution: [1206, 2622]
+  cutout: pill
+  finish: "#938B81"
+android_budget_67:
+  model_name: Android 6.7 · 标准版
+  body_size_mm: [76.5, 168.0, 8.9]
+  bezel_mm: [3.2, 2.6, 7.8, 2.6]
+  corner_radius_mm: 5.0
+  screen_resolution: [720, 1600]
+  cutout: waterdrop
+  finish: "#647D91"
+android_flagship_63:
+  model_name: Android 6.3 · 旗舰版
+  body_size_mm: [71.2, 152.3, 8.1]
+  bezel_mm: [1.38, 1.38, 1.38, 1.38]
+  corner_radius_mm: 7.5
+  screen_resolution: [1200, 2670]
+  cutout: punch_hole
+  finish: "#637E78"
+legacy_compact_16_9:
+  model_name: 经典小屏 · 16∶9
+  body_size_mm: [68.0, 138.0, 9.5]
+  bezel_mm: [13.0, 3.0, 14.0, 3.0]
+  corner_radius_mm: 3.0
+  screen_resolution: [720, 1280]
+  cutout: none
+  finish: "#687181"

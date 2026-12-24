@@ -76,24 +76,7 @@ async def _handle_json_message(
     adapters: DeviceAdapterManager,
 ) -> None:
     msg_type = payload.get("type")
-    if msg_type == "slot_pose_dragged":
-        slot_id = str(payload.get("slot_id", ""))
-        center = payload.get("center_mm")
-        yaw_deg = float(payload.get("yaw_deg", 0.0))
-        if isinstance(center, list) and len(center) == 2:
-            updated = world.drag_slot_pose(
-                slot_id,
-                (float(center[0]), float(center[1])),
-                yaw_deg,
-            )
-            if updated is not None:
-                await bus.broadcast_json(
-                    {
-                        "type": "slots_updated",
-                        "slots": [s.model_dump() for s in world.list_slots()],
-                    }
-                )
-    elif msg_type == "emergency_stop":
+    if msg_type == "emergency_stop":
         await engine.soft_reset()
     elif msg_type == "mock_mode_change":
         slot_id = str(payload.get("slot_id", ""))

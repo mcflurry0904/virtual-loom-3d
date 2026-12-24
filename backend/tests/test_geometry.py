@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import radians, tan
 from pathlib import Path
 
 import pytest
@@ -79,7 +80,25 @@ def test_load_virtual_rack_config() -> None:
     assert rack_cfg.server.http_port == 8770
     assert rack_cfg.server.grbl_tcp_port == 8761
     assert machine_cfg.machine.work_area_mm.x_max == 400.0
-    assert len(rack_cfg.slots) >= 2
+    assert len(rack_cfg.slots) == 8
+
+
+@pytest.mark.parametrize("name", ["virtual_rack.yaml", "presets/matrix_8.yaml"])
+def test_sentry_includes_vise_extents_with_five_percent_margin(name: str) -> None:
+    rack, _ = load_virtual_rack_config(Path(__file__).resolve().parents[2] / "config" / name)
+    camera = rack.cameras["sentry"]
+    assert camera.position_mm == (200, 200, 460)
+    assert camera.look_at_mm == (200, 200, 0)
+    width, height = camera.resolution
+    assert width / height == pytest.approx(16 / 9)
+    cx, cy, elevation = camera.position_mm
+    # Project the fully open v2 vise envelope at the maximum screen height.
+    half_height = (elevation - 15) * tan(radians(camera.fov_deg / 2))
+    for slot in rack.slots:
+        assert slot.station_mm is not None
+        x, y = slot.station_mm
+        assert abs(x - cx) + 50 <= 0.9 * half_height * width / height
+        assert max(abs(y - 108 - cy), abs(y + 104 - cy)) <= 0.9 * half_height
 
 
 def test_resolve_rack_config_path_and_presets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -118,7 +137,7 @@ def test_cli_validate_config_zero_args_and_preset(monkeypatch: pytest.MonkeyPatc
 
     res_default = runner.invoke(cli_app, ["validate-config"])
     assert res_default.exit_code == 0
-    assert "slots=2" in res_default.stdout
+    assert "slots=8" in res_default.stdout
 
     res_preset = runner.invoke(cli_app, ["validate-config", "--preset", "matrix_8"])
     assert res_preset.exit_code == 0

@@ -137,6 +137,7 @@ def test_power_faults_cameras_and_mock_phone() -> None:
     with _make_client() as client:
         r_pow = client.get("/api/power")
         assert r_pow.status_code == 200
+        assert r_pow.json()["fan_rpm"] == 0
         assert r_pow.json()["slots"]["phone_01"]["charging"] is False
 
         r_tog = client.patch("/api/power/phone_01", json={"charging": True})

@@ -80,3 +80,29 @@ body,
   outline: none;
   border-color: var(--accent-blue);
 }
+
+.slots-panel { display: grid; gap: 9px; }
+.slots-actions, .slot-heading, .slot-selects {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+.slots-actions { font-size: 12px; color: var(--text-secondary); }
+.slot-card {
+  display: grid;
+  gap: 7px;
+  padding: 10px;
+  background-color: var(--bg-page);
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+}
+.slot-heading a { color: var(--accent-blue); text-decoration: none; font-size: 12px; }
+.slot-heading a:hover { text-decoration: underline; }
+.slot-heading strong { margin-right: auto; font-size: 13px; }
+.slot-finish { width: 10px; height: 14px; border-radius: 3px; }
+.slot-selects select { min-width: 0; padding: 5px; }
+.slot-selects select:last-child { width: 86px; flex: none; }
+.slot-meta { font-size: 11px; color: var(--text-secondary); }
+.slot-delete { padding: 0 4px; border: 0; color: var(--text-secondary); font-size: 16px; }
+.slot-delete:hover, .slots-panel [role=alert] { color: var(--status-red); }

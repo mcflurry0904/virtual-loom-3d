@@ -35,7 +35,11 @@ export class Studio {
     shadow.bias = -0.00018;
     this.floor.rotation.x = -Math.PI / 2;
     this.floor.layers.set(1);
-    scene.add(this.floor, this.key, this.key.target, new THREE.HemisphereLight(0xffffff, 0xe5e7eb, 1.1));
+    // Neutral bounce from the white bench separates black wiring from
+    // the underside of the matte acrylic without specular glare on top.
+    const bounce = new THREE.DirectionalLight(0xf4f7ff, 1.15);
+    bounce.position.set(-0.55, -1, 0.35);
+    scene.add(this.floor, bounce, this.key, this.key.target, new THREE.HemisphereLight(0xffffff, 0xe5e7eb, 1.1));
   }
 
   setArea(wa: WorkArea) {

@@ -5,7 +5,7 @@ import { group, Hardware, part } from "./Hardware";
 export function frameDimensions(wa: WorkArea) {
   return {
     left: wa.x_min - 50, right: wa.x_max + 50,
-    back: wa.y_min - 66, front: wa.y_max + 50,
+    back: wa.y_min - 80, front: wa.y_max + 50,
     cx: (wa.x_min + wa.x_max) / 2, cz: (wa.y_min + wa.y_max) / 2,
   };
 }
@@ -16,6 +16,7 @@ export interface CameraMounts {
   position: MachinePoint;
   target: MachinePoint;
   handOffset: MachinePoint;
+  handTargetHeight: number;
 }
 
 export function cameraMounts(wa: WorkArea, cameras?: Record<string, CameraConfig>): CameraMounts {
@@ -23,27 +24,9 @@ export function cameraMounts(wa: WorkArea, cameras?: Record<string, CameraConfig
   return {
     position: cameras?.sentry?.position_mm ?? [cx, cz, 460],
     target: cameras?.sentry?.look_at_mm ?? [cx, cz, 0],
-    handOffset: cameras?.hand?.offset_from_head_mm ?? [0, -35, 110],
+    handOffset: cameras?.hand?.offset_from_head_mm ?? [0, 45.20386416120654, 78],
+    handTargetHeight: 13,
   };
-}
-
-function gusset(parent: THREE.Object3D, hw: Hardware, leg: number, width: number) {
-  const outline = new THREE.Shape();
-  outline.moveTo(0, 0);
-  outline.lineTo(leg, 0);
-  outline.lineTo(leg, 3);
-  outline.lineTo(3, leg);
-  outline.lineTo(0, leg);
-  const plate = new THREE.ExtrudeGeometry(outline, {
-    depth: 2, bevelThickness: 0.25, bevelSize: 0.25, bevelSegments: 1,
-  });
-  for (const sign of [-1, 1]) {
-    part(parent, plate, hw.alloy, 0, 0, sign * (width / 2 - 1) - 1);
-  }
-  hw.block(parent, hw.alloy, [leg, 3, width], [leg / 2, 1.5, 0]);
-  hw.block(parent, hw.alloy, [3, leg, width], [1.5, leg / 2, 0]);
-  hw.screw(parent, [leg * 0.64, 3, 0]);
-  hw.screw(parent, [3, leg * 0.64, 0], "x");
 }
 
 export function buildFrame(parent: THREE.Group, wa: WorkArea, hw: Hardware) {
@@ -51,7 +34,7 @@ export function buildFrame(parent: THREE.Group, wa: WorkArea, hw: Hardware) {
   const frame = group(parent, "2020 chassis");
   const center = (back + front) / 2;
   const span = right - left - 20;
-  // Open front at tray level for loading phones and exposing the fan intake.
+  // Leave the front of the deck open for loading phones.
   for (const z of [back, front]) hw.beam(frame, "x", span, cx, -94, z);
   hw.beam(frame, "x", span, cx, 66, back);
 
@@ -62,9 +45,6 @@ export function buildFrame(parent: THREE.Group, wa: WorkArea, hw: Hardware) {
       hw.round(frame, hw.steel, 7, 4, [x, -106, z]);
       hw.round(frame, hw.black, 13, 4, [x, -110, z]);
       hw.round(frame, hw.rubber, 12.5, 8, [x, -116, z]);
-      const corner = group(frame, "Corner gusset", x - side * 10, -84, z);
-      if (side > 0) corner.rotation.y = Math.PI;
-      gusset(corner, hw, 24, 16);
       for (const y of [-94, -16, 40]) hw.screw(frame, [x + side * 10, y, z], "x", side);
       if (z === front) {
         for (const y of [-94, 44]) hw.screw(frame, [x, y, z + 10], "z");
@@ -74,7 +54,7 @@ export function buildFrame(parent: THREE.Group, wa: WorkArea, hw: Hardware) {
     hw.beam(frame, "z", front - back + 20, x, 66, center);
     // Tray ledges connect the perforated plate to the two mid rails.
     for (const z of [wa.y_min - 20, (wa.y_min + wa.y_max) / 2, wa.y_max + 20]) {
-      hw.block(frame, hw.alloy, [32, 5, 20], [x - side * 26, -8.5, z]);
+      hw.block(frame, hw.alloy, [30, 5, 20], [x - side * 25, -8.5, z]);
       hw.block(frame, hw.alloy, [4, 15, 20], [x - side * 12, -18.5, z]);
       hw.screw(frame, [x - side * 14, -17, z], "x", -side);
       hw.round(frame, hw.steel, 4.4, 4, [x - side * 30, -13, z], "y", 6);
@@ -83,25 +63,36 @@ export function buildFrame(parent: THREE.Group, wa: WorkArea, hw: Hardware) {
 }
 
 export function buildSentry(
-  parent: THREE.Group, wa: WorkArea, hw: Hardware, mounts: CameraMounts
+  parent: THREE.Group, wa: WorkArea, hw: Hardware, mounts: CameraMounts,
+  mount: THREE.Box3
 ) {
   const { back } = frameDimensions(wa);
   const [x, z, height] = mounts.position;
   const [tx, tz, ty] = mounts.target;
   const rig = group(parent, "Sentry boom");
-  const top = height + 53;
+  // Seat the 20 mm extrusion directly on the top of the exported camera plate.
+  const top = mount.max.y + 10;
   hw.beam(rig, "y", top - 86, x, (top - 10 + 76) / 2, back);
-  hw.beam(rig, "z", z - back + 30, x, top, (z + back + 10) / 2);
-  const arm = group(rig, "Cantilever gusset", x, top - 10, back + 10);
-  arm.rotation.set(Math.PI, -Math.PI / 2, 0, "YXZ");
-  gusset(arm, hw, 52, 18);
-  for (const sign of [-1, 1]) {
-    const foot = group(rig, "Mast bracket", x + sign * 10, 76, back);
-    if (sign < 0) foot.rotation.y = Math.PI;
-    gusset(foot, hw, 32, 17);
+  const start = back - 10;
+  const end = mount.max.z;
+  hw.beam(rig, "z", end - start, x, top, (start + end) / 2);
+  // A flat rear cover seats all four camera threads on the 34 mm pattern.
+  // The rounded lens housing alone has no flat land at those corners.
+  const shoulder = height + 39;
+  hw.block(rig, hw.graphite, [42, mount.min.y - shoulder, 42],
+    [x, (mount.min.y + shoulder) / 2, z], 0.8);
+  for (const dx of [-17, 17]) {
+    for (const dz of [-17, 17]) {
+      hw.round(rig, hw.steel, 1.5, 10, [x + dx, mount.max.y - 5, z + dz]);
+      hw.screw(rig, [x + dx, mount.max.y, z + dz]);
+    }
   }
-  hw.block(rig, hw.graphite, [38, 4, 44], [x, top - 12, z - 2], 1);
-  for (const dz of [-16, 14]) hw.screw(rig, [x, top + 10, z + dz]);
+  // M5 screws enter from below the plate, into the lower T-slot.
+  for (const dz of [-30, 30]) {
+    hw.screw(rig, [x, mount.min.y, z + dz], "y", -1, 4.25);
+    hw.round(rig, hw.steel, 2.5, 10, [x, mount.min.y + 5, z + dz]);
+    hw.block(rig, hw.graphite, [7.2, 2, 10], [x, mount.max.y + 3, z + dz], 0.3);
+  }
   // Local -Y is the optical axis. No glass or bezel enters the capture frustum.
   const lens = group(rig, "Sentry optics", x, height, z);
   lens.quaternion.setFromUnitVectors(

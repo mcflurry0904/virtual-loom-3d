@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -76,7 +77,7 @@ class SimulationConfig(BaseModel):
 
     tick_hz: int = 60
     time_scale: float = Field(default=1.0, gt=0.0)
-    default_fan_rpm: int = 1800
+    default_fan_rpm: int = 0
     ambient_temp_c: float = 26.0
 
 
@@ -108,7 +109,30 @@ class CalibrationPoints(BaseModel):
     physical_mm: list[list[float]]
 
 
-class SlotConfig(BaseModel):
+Bezel = tuple[float, float, float, float]
+Cutout = Literal["pill", "waterdrop", "punch_hole", "none"]
+
+
+class DeviceProfile(BaseModel):
+    model_name: str
+    body_size_mm: tuple[float, float, float]
+    bezel_mm: Bezel
+    corner_radius_mm: float
+    screen_resolution: tuple[int, int]
+    cutout: Cutout
+    finish: str
+
+
+class MountedDevice(BaseModel):
+    station_mm: tuple[float, float] | None = None
+    profile_id: str | None = None
+    bezel_mm: Bezel = (0, 0, 0, 0)
+    corner_radius_mm: float = 9.0
+    cutout: Cutout = "none"
+    finish: str = "#64748B"
+
+
+class SlotConfig(MountedDevice):
     """Initial slot entry in virtual_rack.yaml."""
 
     slot_id: str
@@ -128,12 +152,14 @@ class VirtualRackConfig(BaseModel):
 
     server: ServerConfig = Field(default_factory=ServerConfig)
     machine_config: str = "config/machine.yaml"
+    cog_twin_dir: Path | None = None
     simulation: SimulationConfig = Field(default_factory=SimulationConfig)
     cameras: dict[str, CameraConfig] = Field(default_factory=dict)
+    device_profiles: dict[str, DeviceProfile] = Field(default_factory=dict)
     slots: list[SlotConfig] = Field(default_factory=list)
 
 
-class SlotState(BaseModel):
+class SlotState(MountedDevice):
     """Runtime slot state exposed over REST and /ws/stage."""
 
     slot_id: str
@@ -149,24 +175,11 @@ class SlotState(BaseModel):
     mock_mode: Literal["target_grid", "feed_scroll"] = "target_grid"
 
 
-class SlotCreateRequest(BaseModel):
-    """Payload for creating a slot."""
-
-    slot_id: str
-    model_name: str = "Generic-6.7-inch"
-    adapter_type: str = "web_mock"
-    adapter_target: str | None = None
-    physical_size_mm: tuple[float, float, float] = (72.0, 160.0, 8.2)
-    screen_resolution: tuple[int, int] = (1080, 2400)
-    pose: SlotPose | None = None
-    safe_margin_mm: float = 2.0
-    calibration_points: CalibrationPoints | None = None
-    mock_mode: Literal["target_grid", "feed_scroll"] = "target_grid"
-
-
 class SlotUpsertRequest(BaseModel):
     """Payload for PUT /api/slots/{slot_id}."""
 
+    profile_id: str | None = None
+    station_mm: tuple[float, float] | None = None
     model_name: str = "Generic-6.7-inch"
     adapter_type: str = "web_mock"
     adapter_target: str | None = None
@@ -175,13 +188,19 @@ class SlotUpsertRequest(BaseModel):
     pose: SlotPose | None = None
     safe_margin_mm: float = 2.0
     calibration_points: CalibrationPoints | None = None
-    pose_drifted: bool | None = None
     mock_mode: Literal["target_grid", "feed_scroll"] = "target_grid"
+
+    pose_drifted: bool | None = None
+
+
+class SlotCreateRequest(SlotUpsertRequest):
+    slot_id: str
 
 
 class SlotPatchRequest(BaseModel):
     """Partial update payload for PATCH /api/slots/{slot_id}."""
 
+    profile_id: str | None = None
     model_name: str | None = None
     adapter_type: str | None = None
     adapter_target: str | None = None

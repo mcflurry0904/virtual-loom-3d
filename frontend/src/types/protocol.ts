@@ -26,6 +26,12 @@ export interface CalibrationPoints {
 export type MockMode = "target_grid" | "feed_scroll";
 
 export interface SlotState {
+  station_mm: [number, number] | null;
+  profile_id: string | null;
+  bezel_mm: [number, number, number, number];
+  corner_radius_mm: number;
+  cutout: "pill" | "waterdrop" | "punch_hole" | "none";
+  finish: string;
   slot_id: string;
   model_name: string;
   adapter_type: string;
@@ -79,6 +85,8 @@ export interface GCodeLogEntry {
 
 export interface WorldInitMessage {
   type: "world_init";
+  device_profiles: Record<string, string>;
+  stations: Record<string, string>;
   machine: { work_area_mm: WorkArea };
   gantry: GantryState;
   grbl_connected: boolean;

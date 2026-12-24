@@ -62,15 +62,14 @@ def test_camera_placeholder_and_ws_binary_upload() -> None:
             ws.send_bytes(packet)
             ws.send_json(
                 {
-                    "type": "slot_pose_dragged",
+                    "type": "mock_mode_change",
                     "slot_id": "phone_01",
-                    "center_mm": [60.0, 105.0],
-                    "yaw_deg": 7.5,
+                    "mode": "feed_scroll",
                 }
             )
             upd = ws.receive_json()
             assert upd["type"] == "slots_updated"
-            assert upd["slots"][0]["pose_drifted"] is True
+            assert upd["slots"][0]["mock_mode"] == "feed_scroll"
 
         r1 = client.get("/api/cameras/sentry/snapshot.jpg")
         assert r1.status_code == 200

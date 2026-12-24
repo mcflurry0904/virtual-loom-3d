@@ -1,13 +1,24 @@
 import * as THREE from "three";
 import type { CameraConfig, WorkArea } from "../types/protocol";
-import { buildController } from "./Controller";
-import { buildCoreXY } from "./CoreXY";
-import { buildFrame, buildSentry, cameraMounts, type CameraMounts } from "./Frame";
+import type { CableHarnessManager } from "./CableHarnessManager";
+import { buildCoreXY, type DriveMounts } from "./CoreXY";
+import { buildFrame, cameraMounts, type CameraMounts } from "./Frame";
 import { batchAssembly, disposeAssembly, group, Hardware } from "./Hardware";
-import { buildToolhead, TIP_REST_HEIGHT } from "./Toolhead";
-import { buildStops, buildTrayCooling } from "./TrayCooling";
+import { type buildFittedToolhead, TIP_REST_HEIGHT } from "./Toolhead";
 
 const MAX_TRAIL_POINTS = 500;
+
+export interface FrameFittings {
+  drive?: DriveMounts;
+  sentryPosition?: CameraMounts["position"];
+}
+
+export interface CarriageFittings {
+  tool: ReturnType<typeof buildFittedToolhead>;
+  handOffset: CameraMounts["handOffset"];
+  handTargetHeight: number;
+  backZ: number;
+}
 
 // Separate segments keep independent touches from drawing a line between phones.
 class Trail {
@@ -47,61 +58,49 @@ class Trail {
 export class GantryBuilder {
   public readonly root = new THREE.Group();
   public readonly mounts: CameraMounts;
-  public readonly sentry: THREE.Group;
-  public readonly syncStops: ReturnType<typeof buildStops>;
-  private readonly yBeam = group(this.root, "Y beam");
-  private readonly xCarriage = group(this.yBeam, "X carriage");
-  private readonly tool: ReturnType<typeof buildToolhead>;
-  private readonly drive: ReturnType<typeof buildCoreXY>;
-  private readonly fanRotors: THREE.Group[];
-  private readonly rapid = new Trail(this.root, new THREE.LineDashedMaterial({
+  public readonly sentry = group(this.root, "Sentry assembly");
+  public readonly yBeam = group(this.root, "Y beam");
+  public readonly xCarriage = group(this.yBeam, "X carriage");
+  public harness?: CableHarnessManager;
+  private tool?: CarriageFittings["tool"];
+  private drive?: ReturnType<typeof buildCoreXY>;
+  private readonly trails = group(this.root, "Motion trails");
+  private readonly rapid = new Trail(this.trails, new THREE.LineDashedMaterial({
     color: 0x94a3b8, dashSize: 4, gapSize: 3,
   }));
-  private readonly touch = new Trail(this.root, new THREE.LineBasicMaterial({ color: 0x2563eb }));
+  private readonly touch = new Trail(this.trails, new THREE.LineBasicMaterial({ color: 0x2563eb }));
 
   private lastX = 0;
   private lastY = 0;
   private lastZDown = false;
   private hasPosition = false;
-  private fanRpm = 1800;
 
-  constructor(wa: WorkArea, cameras?: Record<string, CameraConfig>) {
+  constructor(public readonly wa: WorkArea, cameras?: Record<string, CameraConfig>) {
     const hw = new Hardware();
     this.mounts = cameraMounts(wa, cameras);
     buildFrame(this.root, wa, hw);
-    this.fanRotors = buildTrayCooling(this.root, wa, hw);
-    this.fanRotors.forEach((rotor, i) => { rotor.name = `Fan rotor ${i + 1}`; });
-    buildController(this.root, wa, hw);
-    this.sentry = buildSentry(this.root, wa, hw, this.mounts);
-    this.drive = buildCoreXY(this.root, this.yBeam, wa, hw);
-    this.tool = buildToolhead(this.xCarriage, this.mounts.handOffset, hw);
+    batchAssembly(this.root, new Set([this.sentry, this.yBeam]));
+  }
 
-    const pivots = new Set<THREE.Object3D>([
-      this.sentry, this.yBeam, this.xCarriage, this.tool.plunger, this.tool.spring,
-      ...this.fanRotors, ...this.drive.pivots,
-    ]);
-    for (const obj of [this.root, ...pivots]) {
-      if (obj instanceof THREE.Group) batchAssembly(obj, pivots);
-      if (obj instanceof THREE.Mesh) obj.castShadow = obj.receiveShadow = true;
+  public install(frame: FrameFittings, carriage?: CarriageFittings): void {
+    if (frame.sentryPosition) this.mounts.position = frame.sentryPosition;
+    if (carriage) {
+      this.tool = carriage.tool;
+      this.mounts.handOffset = carriage.handOffset;
+      this.mounts.handTargetHeight = carriage.handTargetHeight;
+      if (frame.drive) {
+        this.drive = buildCoreXY(this.root, this.yBeam, this.xCarriage, this.wa, frame.drive, carriage.backZ);
+        this.drive.update(this.xCarriage.position.x, this.yBeam.position.z);
+      }
     }
-    this.syncStops = buildStops(this.root, hw);
-    this.updatePose(wa.x_min, wa.y_min, false);
-    this.hasPosition = false;
   }
 
-  public setFanRpm(rpm: number): void {
-    this.fanRpm = rpm;
-  }
-
-  public updateFans(dtSec: number): void {
-    const radians = this.fanRpm * (Math.PI * 2 / 60) * dtSec;
-    for (const rotor of this.fanRotors) rotor.rotation.y = (rotor.rotation.y + radians) % (Math.PI * 2);
-  }
-
-  public updatePose(x: number, y: number, down: boolean, screenHeight = 8.2): void {
+  public updatePose(x: number, y: number, down: boolean, screenHeight = this.mounts.handTargetHeight): void {
     this.yBeam.position.z = y;
     this.xCarriage.position.x = x;
-    this.drive.update(x, y);
+    this.drive?.update(x, y);
+    this.harness?.update(x, y);
+    if (!this.tool) return;
     const { plunger, spring, springRestLength, tipMaterial } = this.tool;
     plunger.position.y = down ? screenHeight - TIP_REST_HEIGHT : 0;
     spring.scale.y = 1 - plunger.position.y / springRestLength;
@@ -111,7 +110,7 @@ export class GantryBuilder {
     if (this.hasPosition && down === this.lastZDown && !moved) return;
     if (this.hasPosition && down === this.lastZDown) {
       const trail = down ? this.touch : this.rapid;
-      trail.add(this.lastX, this.lastY, x, y, down ? screenHeight + 0.35 : 15);
+      trail.add(this.lastX, this.lastY, x, y, down ? screenHeight + 0.35 : TIP_REST_HEIGHT + 1);
     }
     this.hasPosition = true;
     this.lastX = x;

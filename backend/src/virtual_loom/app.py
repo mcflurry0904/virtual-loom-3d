@@ -16,10 +16,11 @@ from fastapi.staticfiles import StaticFiles
 from virtual_loom.adapters import DeviceAdapterManager
 from virtual_loom.adapters.base import TouchAction
 from virtual_loom.camera_hub import CameraHub
-from virtual_loom.config import resolve_frontend_dist_dir
+from virtual_loom.config import resolve_cog_twin_dir, resolve_frontend_dist_dir
 from virtual_loom.grbl_server import GrblMotionEngine, GrblTcpServer
 from virtual_loom.routes import (
     cameras_router,
+    cog_router,
     faults_router,
     mock_phone_router,
     power_router,
@@ -39,6 +40,7 @@ def create_app(
     start_grbl_server: bool = True,
     start_sim_loop: bool = True,
     frontend_dist_dir: Path | None = None,
+    cog_twin_dir: Path | None = None,
 ) -> FastAPI:
     """Create and configure the virtual-loom-3d FastAPI application."""
     rack_cfg = rack_config or VirtualRackConfig()
@@ -133,10 +135,12 @@ def create_app(
     app.state.touch_router = touch_router
     app.state.grbl_engine = grbl_engine
     app.state.grbl_server = grbl_server
+    app.state.cog_twin_dir = resolve_cog_twin_dir(cog_twin_dir, rack_cfg.cog_twin_dir)
 
     app.include_router(slots_router)
     app.include_router(power_router)
     app.include_router(cameras_router)
+    app.include_router(cog_router)
     app.include_router(faults_router)
     app.include_router(stage_ws_router)
     app.include_router(mock_phone_router)
