@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
+import logging
 import struct
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
+
+logger = logging.getLogger(__name__)
 
 # uint8 frame_kind, uint8 channel_id, uint16 reserved, uint32 frame_id, uint64 ts_ms, uint32 flags
 HEADER_STRUCT = struct.Struct("<BBHIQI")
@@ -76,26 +79,23 @@ class StageBus:
         self._clients.discard(ws)
 
     async def broadcast_json(self, payload: dict[str, Any]) -> None:
-        if not self._clients:
-            return
-        dead: list[WebSocket] = []
-        for ws in list(self._clients):
-            try:
-                await ws.send_json(payload)
-            except (RuntimeError, OSError):
-                dead.append(ws)
-        for ws in dead:
-            self._clients.discard(ws)
+        await self._broadcast(payload)
 
     async def broadcast_bytes(self, data: bytes) -> None:
-        if not self._clients:
-            return
-        dead: list[WebSocket] = []
-        for ws in list(self._clients):
+        await self._broadcast(data)
+
+    async def _broadcast(self, data: dict[str, Any] | bytes) -> None:
+        for ws in tuple(self._clients):
             try:
-                await ws.send_bytes(data)
-            except (RuntimeError, OSError):
-                dead.append(ws)
-        for ws in dead:
-            with contextlib.suppress(Exception):
-                self._clients.discard(ws)
+                # A half-open transport may stall without raising a disconnect.
+                async with asyncio.timeout(1.0):
+                    if isinstance(data, bytes):
+                        await ws.send_bytes(data)
+                    else:
+                        await ws.send_json(data)
+            except Exception as exc:
+                self.remove(ws)
+                if isinstance(exc, (WebSocketDisconnect, OSError, RuntimeError)):
+                    logger.warning("Removed failed stage socket %r (%r)", ws, exc)
+                else:
+                    logger.exception("Removed failed stage socket %r", ws)

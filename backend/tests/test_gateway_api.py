@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+import json
 import time
 from pathlib import Path
 
@@ -9,6 +11,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from virtual_loom.app import create_app
+from virtual_loom.routes.mock_phone import _render_mock_phone_html
 from virtual_loom.schemas import (
     CameraConfig,
     MachineConfig,
@@ -16,6 +19,7 @@ from virtual_loom.schemas import (
     SlotPose,
     VirtualRackConfig,
 )
+from virtual_loom.world import WorldState
 
 
 def _make_client() -> TestClient:
@@ -39,6 +43,45 @@ def _make_client() -> TestClient:
         start_sim_loop=False,
     )
     return TestClient(app)
+
+
+def test_init_stations_require_both_mount_and_profile() -> None:
+    pose = SlotPose(center_mm=(0, 0))
+    rack = VirtualRackConfig(slots=[
+        SlotConfig(slot_id="mounted", pose=pose, station_mm=(0, 0), profile_id="a"),
+        SlotConfig(slot_id="empty", pose=pose, station_mm=(1, 2)),
+        SlotConfig(slot_id="loose", pose=pose, profile_id="b"),
+    ])
+    init = WorldState(rack, MachineConfig()).build_world_init_payload()
+    assert init["stations"] == {"mounted": "a"}
+
+
+def test_mock_phone_escapes_slot_id_in_html_and_script() -> None:
+    slot_id = '"&</script><div>` ${1+2}'
+    page = _render_mock_phone_html(slot_id, 1080, 2400)
+    assert html.escape(slot_id) in page
+    assert page.count("</script>") == 1
+    literal = page.split("const slotId = ", 1)[1].split(";\n", 1)[0]
+    assert json.loads(literal) == slot_id
+    assert "encodeURIComponent(slotId)" in page
+
+
+def test_mock_phone_ignores_bad_messages_and_keeps_connection() -> None:
+    with (
+        _make_client() as client,
+        client.websocket_connect("/ws/mock-phone/phone_01") as phone,
+    ):
+        phone.send_bytes(b"binary")
+        phone.send_text("{")
+        phone.send_json([])
+        pointer = {"type": "pointer", "action": "down", "v": 34}
+        phone.send_json(pointer)
+        for bad in ("bad", True, None, [], {}):
+            phone.send_json({**pointer, "u": bad})
+        phone.send_text('{"type":"pointer","action":"down","u":1,"v":1e999}')
+        phone.send_json({**pointer, "u": 12})
+        event = phone.receive_json()
+        assert (event["type"], event["u"], event["v"]) == ("touch", 12, 34)
 
 
 def test_touch_websockets_share_server_epoch_timestamp() -> None:

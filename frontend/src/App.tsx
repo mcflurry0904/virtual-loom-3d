@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CameraPreviewDock, type CameraPreviewDockHandle } from "./components/CameraPreviewDock";
 import { RightSidebar, type SidebarTabId } from "./components/RightSidebar";
 import { StageViewport } from "./components/StageViewport";
 import { TopBar, type TopBarHandle } from "./components/TopBar";
 import { FaultsTab } from "./components/tabs/FaultsTab";
-import { LogsTab } from "./components/tabs/LogsTab";
+import { LogsTab, type LogRow } from "./components/tabs/LogsTab";
 import { PowerTab } from "./components/tabs/PowerTab";
 import { SlotsTab } from "./components/tabs/SlotsTab";
 import type { LoomStage } from "./scene/LoomStage";
@@ -13,7 +13,6 @@ import { stageSocket } from "./services/stageSocket";
 import type {
   CameraConfig,
   FaultConfig,
-  GCodeLogEntry,
   PowerSummary,
   SlotState,
 } from "./types/protocol";
@@ -40,23 +39,22 @@ export function App() {
     grbl_alarm_after_lines: null,
     touch_drop_rate: 0,
   });
-  const [logs, setLogs] = useState<GCodeLogEntry[]>([]);
-
-  const handleStageReady = useCallback((stage: LoomStage) => {
-    stageRef.current = stage;
-    const rig = new VirtualCameraRig();
-    rig.setOnPreview((camId, url) => {
-      cameraDockRef.current?.updatePreview(camId, url);
-    });
-    rigRef.current = rig;
-  }, []);
+  const nextLogId = useRef(0);
+  const [logs, setLogs] = useState<LogRow[]>([]);
 
   useEffect(() => {
     rigRef.current?.setPreviewEnabled(cameraDockOpen);
-  }, [cameraDockOpen]);
+  }, [cameraDockOpen, cameras]);
 
   useEffect(() => {
-    const unsubConn = stageSocket.onConnection(setWsConnected);
+    const unsubConn = stageSocket.onConnection(connected => {
+      setWsConnected(connected);
+      if (!connected) {
+        // Discard pending JPEG readbacks before a new socket can receive them.
+        stageRef.current?.setCameraRig(null);
+        rigRef.current = null;
+      }
+    });
     const unsubMsg = stageSocket.onMessage((msg) => {
       if (msg.type === "state_tick") {
         stageRef.current?.applyStateTick(msg.gantry, msg.active_slot);
@@ -64,11 +62,15 @@ export function App() {
       } else if (msg.type === "mock_phone_touch") {
         stageRef.current?.applyMockTouch(msg.slot_id, msg.action, msg.u, msg.v);
       } else if (msg.type === "world_init") {
-        stageRef.current?.setWorkArea(msg.machine.work_area_mm, msg.cameras);
-        stageRef.current?.syncSlots(msg.slots);
-        stageRef.current?.applyStateTick(msg.gantry);
-        rigRef.current?.updateConfigs(msg.cameras);
-        stageRef.current?.setCameraRig(rigRef.current);
+        topBarRef.current?.updateTick(msg);
+        const stage = stageRef.current;
+        if (stage) {
+          const rig = new VirtualCameraRig(msg.cameras);
+          rig.setOnPreview((camId, url) => cameraDockRef.current?.updatePreview(camId, url));
+          rigRef.current = rig;
+          stage.setCameraRig(rig);
+          stage.applyWorld(msg);
+        }
         setSlots(msg.slots);
         setProfiles(msg.device_profiles);
         setStations(msg.stations);
@@ -89,7 +91,8 @@ export function App() {
       } else if (msg.type === "faults_updated") {
         setFaults(msg.faults);
       } else if (msg.type === "gcode_log") {
-        setLogs((prev) => [...prev.slice(-299), msg]);
+        const entry = { ...msg, id: ++nextLogId.current };
+        setLogs((prev) => [...prev.slice(-299), entry]);
       }
     });
 
@@ -124,7 +127,7 @@ export function App() {
         onEmergencyStop={() => stageSocket.sendJson({ type: "emergency_stop" })}
       />
       <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
-        <StageViewport onStageReady={handleStageReady}>
+        <StageViewport stageRef={stageRef}>
           <CameraPreviewDock ref={cameraDockRef} open={cameraDockOpen} cameras={cameras} />
         </StageViewport>
         <RightSidebar renderTab={renderTab} />

@@ -5,13 +5,38 @@ from __future__ import annotations
 import io
 from collections import deque
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from typing import Literal, SupportsIndex, overload
 
 from PIL import Image, ImageDraw
 
 from virtual_loom.adapters.base import TouchAction
 
 TouchListener = Callable[[str, TouchAction, int, int, int], Awaitable[None]]
+MockMode = Literal["target_grid", "feed_scroll"]
+TouchEvent = tuple[TouchAction, int, int, int]
+
+
+class _TouchHistory(deque[TouchEvent]):
+    """Bounded history with the previous list's slice and comparison semantics."""
+
+    @overload
+    def __getitem__(self, index: SupportsIndex, /) -> TouchEvent: ...
+
+    @overload
+    def __getitem__(self, index: slice, /) -> list[TouchEvent]: ...
+
+    def __getitem__(self, index: SupportsIndex | slice, /) -> TouchEvent | list[TouchEvent]:
+        if isinstance(index, slice):
+            return list(self)[index]
+        return super().__getitem__(index)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, list):
+            return list(self) == other
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
 
 
 class WebMockAdapter:
@@ -23,20 +48,40 @@ class WebMockAdapter:
         self,
         slot_id: str,
         screen_resolution: tuple[int, int] = (1080, 2400),
-        mode: Literal["target_grid", "feed_scroll"] = "target_grid",
+        mode: MockMode = "target_grid",
     ) -> None:
         self.slot_id = slot_id
-        self.screen_resolution = screen_resolution
-        self.mode: Literal["target_grid", "feed_scroll"] = mode
+        self._screen_resolution = screen_resolution
+        self._mode = mode
         self.tap_count: int = 0
         self.scroll_y: float = 0.0
         self.liked_cards: set[int] = set()
         self.strokes: deque[list[tuple[int, int]]] = deque(maxlen=20)
-        self.events: list[tuple[TouchAction, int, int, int]] = []
+        self.events = _TouchHistory(maxlen=2000)
         self.active_pointer: tuple[int, int] | None = None
         self._listeners: list[TouchListener] = []
         self._last_frame: bytes | None = None
         self._dirty: bool = True
+
+    @property
+    def screen_resolution(self) -> tuple[int, int]:
+        return self._screen_resolution
+
+    @screen_resolution.setter
+    def screen_resolution(self, value: tuple[int, int]) -> None:
+        if self._screen_resolution != value:
+            self._screen_resolution = value
+            self._dirty = True
+
+    @property
+    def mode(self) -> MockMode:
+        return self._mode
+
+    @mode.setter
+    def mode(self, value: MockMode) -> None:
+        if self._mode != value:
+            self._mode = value
+            self._dirty = True
 
     def add_listener(self, listener: TouchListener) -> None:
         self._listeners.append(listener)

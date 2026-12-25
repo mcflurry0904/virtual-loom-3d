@@ -15,6 +15,41 @@ from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
 
 
+async def test_mock_events_keep_only_latest_2000_touches() -> None:
+    mock = WebMockAdapter("phone")
+    for i in range(2005):
+        await mock.inject_touch("move", i, 10)
+    assert len(mock.events) == 2000
+    assert mock.events[0] == ("move", 5, 10, 0)
+    assert mock.events[-1] == ("move", 2004, 10, 0)
+    assert mock.events[-2:] == [("move", 2003, 10, 0), ("move", 2004, 10, 0)]
+
+
+async def test_ensure_slot_invalidates_cached_jpeg_on_resize_and_mode_change() -> None:
+    rack = VirtualRackConfig(
+        slots=[SlotConfig(slot_id="phone", pose=SlotPose(center_mm=(0, 0)))]
+    )
+    slot = WorldState(rack, MachineConfig()).list_slots()[0]
+    adapters = DeviceAdapterManager()
+    mock = await adapters.ensure_slot(slot)
+    assert isinstance(mock, WebMockAdapter)
+    await mock.inject_touch("down", 200, 400)
+    original = mock.get_latest_frame_jpeg()
+    assert original and original.startswith(b"\xff\xd8")
+    assert await adapters.ensure_slot(slot) is mock
+    assert mock.get_latest_frame_jpeg() is original
+
+    slot.screen_resolution = (720, 1600)
+    assert await adapters.ensure_slot(slot) is mock
+    resized = mock.get_latest_frame_jpeg()
+    assert resized and resized != original
+    slot.mock_mode = "feed_scroll"
+    assert await adapters.ensure_slot(slot) is mock
+    feed = mock.get_latest_frame_jpeg()
+    assert feed and feed != resized
+    await adapters.stop_all()
+
+
 async def test_web_mock_e2e_tap_and_swipe_over_tcp() -> None:
     rack = VirtualRackConfig(
         slots=[

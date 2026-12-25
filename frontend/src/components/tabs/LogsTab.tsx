@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { GCodeLogEntry } from "../../types/protocol";
 
+export type LogRow = GCodeLogEntry & { id: number };
+
 interface LogsTabProps {
-  logs: GCodeLogEntry[];
+  logs: LogRow[];
   onClear: () => void;
 }
 
@@ -44,11 +46,11 @@ export function LogsTab({ logs, onClear }: LogsTabProps) {
         {logs.length === 0 ? (
           <span style={{ color: "var(--text-muted)", fontSize: 12 }}>暂无 G-code 执行记录</span>
         ) : (
-          logs.map((entry, idx) => {
+          logs.map((entry) => {
             const isErr = entry.response.startsWith("error") || entry.response.startsWith("ALARM") || entry.response === "<TIMEOUT>";
             return (
               <div
-                key={`${entry.ts_ms}-${idx}`}
+                key={entry.id}
                 className="mono-num"
                 style={{
                   fontSize: 11,

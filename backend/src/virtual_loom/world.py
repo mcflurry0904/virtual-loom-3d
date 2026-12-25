@@ -233,7 +233,9 @@ class WorldState:
                 key: p.model_name for key, p in self.rack_config.device_profiles.items()
             },
             "stations": {
-                cfg.slot_id: cfg.profile_id for cfg in self.rack_config.slots if cfg.station_mm
+                cfg.slot_id: cfg.profile_id
+                for cfg in self.rack_config.slots
+                if cfg.station_mm and cfg.profile_id
             },
             "slots": [s.model_dump() for s in self.slots.values()],
             "cameras": {cid: cam.model_dump() for cid, cam in self.cameras.items()},

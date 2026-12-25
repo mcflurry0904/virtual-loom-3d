@@ -164,15 +164,17 @@ export class CogOverlayManager {
     this.gantry.harness?.sync(this.phones);
   }
 
-  async load(): Promise<void> {
+  async load(): Promise<"ready" | "degraded"> {
     const { signal } = this.abort;
     const pending = new THREE.Group();
     try {
       const response = await fetch("/api/cog/manifest", { cache: "no-store", signal });
       if (!response.ok) throw new Error("Cog manifest HTTP " + response.status);
       const manifest: CogManifest = await response.json();
-      if (signal.aborted || !manifest.available) return;
-      if (manifest.schema_version !== "2.0.0" || manifest.unit !== "mm" || manifest.up_axis !== "Y") {
+      signal.throwIfAborted();
+      if (manifest.available === false) return "degraded";
+      if (manifest.available !== true || manifest.schema_version !== "2.0.0" ||
+          manifest.unit !== "mm" || manifest.up_axis !== "Y" || !manifest.parts?.length) {
         throw new Error("Expected a Cog v2.0.0 Y-up millimetre export");
       }
       const { GLTFLoader } = await import("three/examples/jsm/loaders/GLTFLoader.js");
@@ -183,9 +185,17 @@ export class CogOverlayManager {
         if (!asset.ok) throw new Error(spec.glb_path + " HTTP " + asset.status);
         const { scene } = await loader.parseAsync(await asset.arrayBuffer(), "");
         pending.add(scene);
+        if (!scene.getObjectByProperty("isMesh", true) || !spec.instances.length) {
+          throw new Error("Empty Cog part " + spec.glb_path);
+        }
         return { spec, scene };
       }));
-      if (signal.aborted) return;
+      signal.throwIfAborted();
+      // Settle every parser for cleanup, then reject before mounting any partial assembly.
+      const loaded = results.map(result => {
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      });
       // The export has already applied cad_to_three. One scene unit is one mm.
       const { frame, carriage, slot } = manifest.anchor_bindings;
       const { optics, wiring, drivetrain } = manifest;
@@ -208,9 +218,7 @@ export class CogOverlayManager {
       const edges = new THREE.LineBasicMaterial({
         color: 0x1f2937, transparent: true, opacity: 0.32, depthWrite: false,
       });
-      for (const result of results) {
-        if (result.status === "rejected") throw result.reason;
-        const { spec, scene } = result.value;
+      for (const { spec, scene } of loaded) {
         const hint = spec.material_hint;
         scene.traverse(mesh => {
           if (!(mesh instanceof THREE.Mesh)) return;
@@ -269,9 +277,7 @@ export class CogOverlayManager {
       this.sync();
       const count = manifest.parts.reduce((n, p) => n + p.instances.length, 0);
       console.info(`Cog ${manifest.schema_version}: ${parts.size} GLBs, ${count} instances`);
-    } catch (error) {
-      this.stations.clear();
-      if (!signal.aborted) console.warn("Cog assembly unavailable", error);
+      return "ready";
     } finally {
       disposeAssembly(pending);
     }

@@ -36,7 +36,7 @@ function boxGlb(min, max) {
   return Buffer.concat([header, chunk, binHeader, binary]);
 }
 
-function fixture(t) {
+function fixture(t, beforeAsset) {
   const assets = new Map();
   const parts = [];
   function add(id, anchor, min, max, instances = [{}]) {
@@ -95,6 +95,7 @@ function fixture(t) {
   };
   const fetch = t.mock.method(globalThis, "fetch", async url => {
     if (url === "/api/cog/manifest") return Response.json(manifest);
+    await beforeAsset?.(url);
     return assets.has(url) ? new Response(assets.get(url)) : new Response(null, { status: 404 });
   });
   const ctx = new Proxy({}, { get: () => () => {} });
@@ -434,7 +435,43 @@ test("shared PETG geometry and edges are released once", async t => {
 test("missing export requests no GLB", async t => {
   const { manifest, manager, fetch, gantry } = fixture(t);
   manifest.available = false;
-  await manager.load();
+  assert.equal(await manager.load(), "degraded");
   assert.equal(fetch.mock.callCount(), 1);
   assert.equal(gantry.xCarriage.children.length, 0);
+});
+
+test("a missing GLB rejects the entire assembly instead of reporting readiness", async t => {
+  const { manager, assets, gantry } = fixture(t);
+  assets.delete("/api/cog/assets/z_carriage_plate.glb");
+  await assert.rejects(manager.load(), /z_carriage_plate.glb HTTP 404/);
+  assert.equal(gantry.root.getObjectByName("Cog frame"), undefined);
+  assert.equal(gantry.xCarriage.children.length, 0);
+});
+
+test("only an explicit available: false permits a basic chassis", async t => {
+  const { manager, manifest } = fixture(t);
+  delete manifest.available;
+  await assert.rejects(manager.load(), /Expected a Cog/);
+});
+
+test("the last GLB gates mounting and uses the latest slot list and gantry position", async t => {
+  const last = Promise.withResolvers();
+  const requested = Promise.withResolvers();
+  const { manager, phones, gantry } = fixture(t, async url => {
+    if (url.endsWith("/deck_plate.glb")) {
+      requested.resolve();
+      await last.promise;
+    }
+  });
+  const loading = manager.load();
+  await requested.promise;
+  assert.equal(gantry.root.getObjectByName("Cog frame"), undefined);
+  const phone = phones.get("a");
+  phone.syncSlot({ ...phone.slot, physical_size_mm: [76.5, 168, 8.9], pose: { center_mm: [42.25, 90], yaw_deg: 0 } });
+  gantry.updatePose(146, 87.7, false);
+  last.resolve();
+  assert.equal(await loading, "ready");
+  assert.deepEqual(world(gantry.root.getObjectByName("z_carriage_plate_0")).toArray(), [146, 146, 87.7]);
+  near(gantry.root.getObjectByName("phone_vise_jaw_x_0").position.x, 36.5);
+  near(world(phone.group).x, 42.25);
 });

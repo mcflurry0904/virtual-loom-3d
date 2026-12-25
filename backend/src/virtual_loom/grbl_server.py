@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import re
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from virtual_loom.schemas import GCodeLogEntry
 from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
+
+if sys.platform == "win32":
+    import ctypes
+
+    _winmm = ctypes.WinDLL("winmm")
+
+logger = logging.getLogger(__name__)
 
 WELCOME_BANNER = "Grbl 1.1h ['$' for help]\r\n"
 
@@ -65,11 +75,11 @@ class _Segment:
     move: _Move | None
 
 
-def _sleep_until(deadline: float) -> None:
-    # Python 3.11+ uses a high-resolution waitable timer for time.sleep on Windows.
+def _wait_until(deadline: float, interrupt: threading.Event) -> None:
+    # Account for dispatch time, including the first worker startup.
     remaining = deadline - time.perf_counter()
     if remaining > 0:
-        time.sleep(remaining)
+        interrupt.wait(remaining)
 
 
 class GrblMotionEngine:
@@ -90,8 +100,10 @@ class GrblMotionEngine:
         self._segment: _Segment | None = None
         self._z_timer: _ZTransition | None = None
         self._previous_move: _Timer | None = None
-        self._wake: asyncio.Future[None] | None = None
+        self._wake: Callable[[], None] | None = None
         self._wake_at = 0.0
+        self._wait_pool: ThreadPoolExecutor | None = None
+        self._high_resolution = False
         self._current_feedrate: float = (
             world.machine_config.machine.feedrate_mm_per_min.swipe_max
         )
@@ -108,12 +120,13 @@ class GrblMotionEngine:
 
     async def feed_hold(self) -> None:
         """Immediate feed hold (!): freeze interpolation and lift Z."""
-        self.world.gantry.status = "Hold"
+        if not self._alarm_active:
+            self.world.gantry.status = "Hold"
         await self._set_z(False, immediate=True)
 
     def cycle_start(self) -> None:
         """Resume from Hold (~)."""
-        if self.world.gantry.status == "Hold":
+        if not self._alarm_active and self.world.gantry.status == "Hold":
             if self._segment is not None:
                 self._segment.timer.last = time.perf_counter()
                 self._reschedule(self._segment.timer)
@@ -165,10 +178,21 @@ class GrblMotionEngine:
         """Wake the loop if a new command ends before its scheduled wake-up."""
         if (
             self._wake is not None
-            and not self._wake.done()
             and timer.deadline(self.world.rack_config.simulation.time_scale) < self._wake_at
         ):
-            self._wake.set_result(None)
+            self._wake()
+
+    def stop(self) -> None:
+        """Interrupt and join the simulation's timer worker, including on cancellation."""
+        if self._wake is not None:
+            self._wake()
+            self._wake = None
+        if self._wait_pool is not None:
+            self._wait_pool.shutdown(wait=True)
+            self._wait_pool = None
+        if sys.platform == "win32" and self._high_resolution:
+            _winmm.timeEndPeriod(1)
+            self._high_resolution = False
 
     async def wait_for_step(self, next_tick: float) -> None:
         """Wait for the next sample or command boundary, whichever comes first."""
@@ -185,19 +209,32 @@ class GrblMotionEngine:
                 return
 
             self._wake_at = deadline
-            wake = self._wake = loop.create_future()
-            # Only the wait runs off-loop. Commands and realtime bytes remain responsive.
-            if sys.platform == "win32":
-                sleeper = loop.run_in_executor(None, _sleep_until, deadline)
-            else:
-                sleeper = asyncio.create_task(asyncio.sleep(delay))
             try:
-                await asyncio.wait((wake, sleeper), return_when=asyncio.FIRST_COMPLETED)
-                if sleeper.done():
-                    sleeper.result()
+                if sys.platform == "win32":
+                    if self._wait_pool is None:
+                        # Event.wait otherwise rounds short waits to ~16 ms on Windows.
+                        self._wait_pool = ThreadPoolExecutor(
+                            max_workers=1, thread_name_prefix="grbl-timer"
+                        )
+                        self._high_resolution = _winmm.timeBeginPeriod(1) == 0
+                        if not self._high_resolution:
+                            logger.warning("Could not request 1 ms Windows timer resolution")
+                    interrupt = threading.Event()
+                    self._wake = interrupt.set
+                    # Always await the worker's return before arming another deadline.
+                    await loop.run_in_executor(self._wait_pool, _wait_until, deadline, interrupt)
+                else:
+                    wake = asyncio.Event()
+                    self._wake = wake.set
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(delay):
+                            await wake.wait()
+                if self._wake is None:  # stop() interrupted this wait
+                    return
             finally:
+                if self._wake is not None:
+                    self._wake()
                 self._wake = None
-                sleeper.cancel()
 
     async def step(self, dt_sec: float | None = None, *, publish: bool = True) -> None:
         """Use monotonic elapsed time in production, or an explicit delta for manual steps."""
@@ -245,16 +282,16 @@ class GrblMotionEngine:
         if not cleaned:
             return "ok\r\n"
 
-        if self.world.faults.grbl_timeout_next:
-            self.world.faults.grbl_timeout_next = False
-            await self._record_log(cleaned, "<TIMEOUT>", t0)
-            return None
-
         upper = cleaned.upper()
         if self._alarm_active and upper != "$X":
             resp = "error:9\r\n"
             await self._record_log(cleaned, resp.strip(), t0)
             return resp
+
+        if self.world.faults.grbl_timeout_next:
+            self.world.faults.grbl_timeout_next = False
+            await self._record_log(cleaned, "<TIMEOUT>", t0)
+            return None
 
         if (
             upper != "$X"
@@ -384,6 +421,7 @@ class GrblTcpServer:
         self.port = port
         self._server: asyncio.AbstractServer | None = None
         self._active_writer: asyncio.StreamWriter | None = None
+        self._session_lock = asyncio.Lock()
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._bound_port: int = port
 
@@ -404,11 +442,16 @@ class GrblTcpServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if self._active_writer is not None:
+            self._active_writer.close()
+        self._active_writer = writer
         task = asyncio.create_task(self._handle_client(reader, writer))
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
 
     async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
         for task in list(self._client_tasks):
             task.cancel()
         if self._client_tasks:
@@ -419,20 +462,37 @@ class GrblTcpServer:
                 await self._active_writer.wait_closed()
             self._active_writer = None
         if self._server is not None:
-            self._server.close()
             await self._server.wait_closed()
             self._server = None
+        self.engine.stop()
 
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        if self._active_writer is not None:
-            self._active_writer.close()
-        self._active_writer = writer
-        self.engine.world.grbl_connected = True
+        # A replacement must wait for the previous worker and its Z release,
+        # even if several clients connect before that cleanup finishes.
+        try:
+            async with self._session_lock:
+                if self._active_writer is not writer:
+                    return
+                self.engine.world.grbl_connected = True
+                try:
+                    await self._run_session(reader, writer)
+                except ConnectionError:
+                    pass
+                finally:
+                    self.engine.world.grbl_connected = False
+                    await self.engine.soft_reset()
+        finally:
+            if self._active_writer is writer:
+                self._active_writer = None
+            writer.close()
 
+    async def _run_session(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         writer.write(WELCOME_BANNER.encode("ascii"))
         await writer.drain()
 
@@ -441,11 +501,13 @@ class GrblTcpServer:
         buf = bytearray()
 
         try:
-            while True:
+            while not writer.is_closing():
                 chunk = await reader.read(256)
-                if not chunk:
+                if not chunk or writer.is_closing():
                     break
                 for b in chunk:
+                    if writer.is_closing():
+                        break
                     if b == 0x3F:  # '?'
                         writer.write(self.engine.status_report().encode("ascii"))
                         await writer.drain()
@@ -475,26 +537,21 @@ class GrblTcpServer:
                             await line_queue.put(line)
                     else:
                         buf.append(b)
-        except (ConnectionResetError, BrokenPipeError):
-            pass
         finally:
             worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await worker_task
-            if self._active_writer is writer:
-                self._active_writer = None
-                self.engine.world.grbl_connected = False
-                await self.engine.soft_reset()
-            writer.close()
 
     async def _command_worker(
         self,
         line_queue: asyncio.Queue[str],
         writer: asyncio.StreamWriter,
     ) -> None:
-        while True:
+        while not writer.is_closing():
             line = await line_queue.get()
             try:
+                if writer.is_closing():
+                    return
                 resp = await self.engine.execute_line(line)
                 if resp is not None:
                     writer.write(resp.encode("ascii"))

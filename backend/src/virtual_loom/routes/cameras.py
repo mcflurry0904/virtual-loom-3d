@@ -28,8 +28,10 @@ def _get_bus(request: Request) -> StageBus:
 @router.get("", response_model=CameraListResponse)
 async def list_cameras(request: Request) -> CameraListResponse:
     world = _get_world(request)
-    srv = world.rack_config.server
-    base = f"http://{srv.host}:{srv.http_port}"
+    origin = request.base_url
+    if origin.hostname == "0.0.0.0":
+        origin = origin.replace(hostname="127.0.0.1")
+    base = str(origin).rstrip("/")
     cams = [
         CameraInfo(
             cam_id=cam_id,

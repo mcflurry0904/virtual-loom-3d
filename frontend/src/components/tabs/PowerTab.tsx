@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { api } from "../../services/api";
 import type { PowerSummary } from "../../types/protocol";
 
@@ -7,6 +8,16 @@ interface PowerTabProps {
 
 export function PowerTab({ power }: PowerTabProps) {
   const slots = Object.values(power.slots);
+  const [error, setError] = useState("");
+
+  const setCharging = async (slotId: string, charging: boolean) => {
+    setError("");
+    try {
+      await api.setSlotCharging(slotId, charging);
+    } catch {
+      setError(`${slotId} 充电状态更新失败，请检查连接后重试。`);
+    }
+  };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -25,6 +36,7 @@ export function PowerTab({ power }: PowerTabProps) {
         <span className="mono-num">环境温度: {power.ambient_temp_c.toFixed(1)} °C</span>
       </div>
 
+      {error && <span role="alert">{error}</span>}
       {slots.map((s) => (
         <div
           key={s.slot_id}
@@ -44,7 +56,7 @@ export function PowerTab({ power }: PowerTabProps) {
               <input
                 type="checkbox"
                 checked={s.charging}
-                onChange={(e) => void api.setSlotCharging(s.slot_id, e.target.checked)}
+                onChange={(e) => void setCharging(s.slot_id, e.target.checked)}
               />
               充电中
             </label>

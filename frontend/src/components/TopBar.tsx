@@ -1,8 +1,8 @@
 import { forwardRef, useImperativeHandle, useRef } from "react";
-import type { StateTickMessage } from "../types/protocol";
+import type { StateTickMessage, WorldInitMessage } from "../types/protocol";
 
 export interface TopBarHandle {
-  updateTick(tick: StateTickMessage): void;
+  updateTick(tick: StateTickMessage | WorldInitMessage): void;
 }
 
 interface TopBarProps {
@@ -23,7 +23,7 @@ export const TopBar = forwardRef<TopBarHandle, TopBarProps>(function TopBar(
   const hitRef = useRef<HTMLSpanElement>(null);
 
   useImperativeHandle(ref, () => ({
-    updateTick(tick: StateTickMessage) {
+    updateTick(tick: StateTickMessage | WorldInitMessage) {
       if (xRef.current) xRef.current.textContent = tick.gantry.x_mm.toFixed(2).padStart(6, "0");
       if (yRef.current) yRef.current.textContent = tick.gantry.y_mm.toFixed(2).padStart(6, "0");
       if (zRef.current) {
@@ -39,7 +39,7 @@ export const TopBar = forwardRef<TopBarHandle, TopBarProps>(function TopBar(
       }
       if (hitRef.current) {
         hitRef.current.textContent =
-          tick.active_slot && tick.touch_uv
+          tick.type === "state_tick" && tick.active_slot && tick.touch_uv
             ? `${tick.active_slot} (${tick.touch_uv[0]}, ${tick.touch_uv[1]})`
             : "—";
       }

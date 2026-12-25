@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { api } from "../services/api";
 import type { CameraConfig } from "../types/protocol";
 
@@ -13,6 +13,7 @@ interface CameraPreviewDockProps {
 
 export const CameraPreviewDock = forwardRef<CameraPreviewDockHandle, CameraPreviewDockProps>(
   function CameraPreviewDock({ open, cameras }, ref) {
+    const [error, setError] = useState("");
     const imgRefs = useRef<Record<"sentry" | "hand", HTMLImageElement | null>>({
       sentry: null,
       hand: null,
@@ -81,12 +82,16 @@ export const CameraPreviewDock = forwardRef<CameraPreviewDockHandle, CameraPrevi
     const sentryCfg = cameras.sentry;
     const handCfg = cameras.hand;
 
-    const toggleGlare = (camId: "sentry" | "hand", checked: boolean) => {
-      void api.patchCameraConfig(camId, { glare_enabled: checked });
-    };
-
-    const changeNoise = (camId: "sentry" | "hand", noise: number) => {
-      void api.patchCameraConfig(camId, { noise_level: noise });
+    const updateCamera = async (
+      camId: "sentry" | "hand",
+      changes: Partial<Pick<CameraConfig, "glare_enabled" | "noise_level">>
+    ) => {
+      setError("");
+      try {
+        await api.patchCameraConfig(camId, changes);
+      } catch {
+        setError(`${camId} 设置更新失败，请检查连接后重试。`);
+      }
     };
 
     return (
@@ -150,7 +155,7 @@ export const CameraPreviewDock = forwardRef<CameraPreviewDockHandle, CameraPrevi
                     <input
                       type="checkbox"
                       checked={cfg.glare_enabled}
-                      onChange={(e) => toggleGlare(camId, e.target.checked)}
+                      onChange={(e) => void updateCamera(camId, { glare_enabled: e.target.checked })}
                     />
                     反光
                   </label>
@@ -162,7 +167,7 @@ export const CameraPreviewDock = forwardRef<CameraPreviewDockHandle, CameraPrevi
                       max={0.5}
                       step={0.05}
                       value={cfg.noise_level}
-                      onChange={(e) => changeNoise(camId, Number(e.target.value))}
+                      onChange={(e) => void updateCamera(camId, { noise_level: Number(e.target.value) })}
                       style={{ width: 80 }}
                     />
                   </label>
@@ -171,6 +176,7 @@ export const CameraPreviewDock = forwardRef<CameraPreviewDockHandle, CameraPrevi
             </div>
           );
         })}
+        {error && <span role="alert">{error}</span>}
       </div>
     );
   }

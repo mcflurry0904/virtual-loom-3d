@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
+import threading
 import time
 from collections.abc import AsyncIterator
 from statistics import median
@@ -83,6 +85,54 @@ async def test_realtime_continuous_short_moves_and_dwell() -> None:
             samples.append(time.perf_counter() - start)
             assert world.gantry.x_mm == origin + direction * 35
     assert median(samples) == pytest.approx(0.300, abs=0.015), samples
+
+
+async def test_high_frequency_moves_and_dwell_repeat_without_timer_backlog() -> None:
+    world, engine = _make_engine(time_scale=20)
+    samples = []
+    async with _running_simulation(engine):
+        for index in range(11):
+            direction = 1 if index % 2 == 0 else -1
+            origin = world.gantry.x_mm
+            start = time.perf_counter()
+            async with asyncio.timeout(1):
+                for i in range(1, 101):  # 0.5 ms per segment with time_scale=20
+                    cmd = f"G1 X{origin + direction * i} F6000"
+                    assert await engine.execute_line(cmd) == "ok\r\n"
+                assert await engine.execute_line("G4 P0.5") == "ok\r\n"
+            samples.append(time.perf_counter() - start)
+            assert world.gantry.x_mm == origin + direction * 100
+            assert world.gantry.status == "Idle"
+    assert median(samples) == pytest.approx(0.075, abs=0.015), samples
+
+
+async def test_stop_interrupts_pending_wait_and_is_idempotent() -> None:
+    _, engine = _make_engine()
+    wait = asyncio.create_task(engine.wait_for_step(time.perf_counter() + 5))
+    await asyncio.sleep(0)
+    start = time.perf_counter()
+    engine.stop()
+    engine.stop()
+    await asyncio.wait_for(wait, timeout=1)
+    assert time.perf_counter() - start < 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows timer worker")
+async def test_windows_timer_interrupts_long_wait_and_joins_on_cancel() -> None:
+    world, engine = _make_engine(time_scale=1)
+    world.rack_config.simulation.tick_hz = 1
+    async with _running_simulation(engine):
+        await asyncio.sleep(0.02)
+        async with asyncio.timeout(0.5):
+            for _ in range(10):
+                await asyncio.sleep(0)  # arm the idle 1 s deadline before each interrupt
+                assert await engine.execute_line("G4 P0.002") == "ok\r\n"
+        workers = [t for t in threading.enumerate() if t.name.startswith("grbl-timer")]
+        assert len(workers) == 1
+        await asyncio.sleep(0.01)
+        start = time.perf_counter()
+    assert time.perf_counter() - start < 0.5
+    assert not workers[0].is_alive()
 
 
 async def test_quantized_ticks_carry_time_between_moves(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -289,6 +339,58 @@ async def test_grbl_fault_injection_timeout_and_alarm() -> None:
     assert await engine.execute_line("G0 X10 Y10") == "error:9\r\n"
     assert await engine.execute_line("$X") == "ok\r\n"
     assert world.gantry.status == "Idle"
+
+
+async def test_alarm_survives_realtime_hold_and_cycle_start() -> None:
+    world, engine = _make_engine()
+    async with _running_server(engine) as server:
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
+        try:
+            await reader.readline()
+            world.faults.grbl_alarm_after_lines = 1
+            writer.write(b"G21\n")
+            assert await reader.readline() == b"ALARM:1\r\n"
+            writer.write(b"!?~?M8\nG1 X10\n$X\nG90\n")
+            for _ in range(2):
+                assert (await reader.readline()).startswith(b"<Alarm|MPos:")
+            assert await reader.readline() == b"error:9\r\n"
+            assert await reader.readline() == b"error:9\r\n"
+            assert await reader.readline() == b"ok\r\n"
+            assert await reader.readline() == b"ok\r\n"
+            assert not world.gantry.z_down and world.gantry.x_mm == 0
+            assert world.gantry.status == "Idle"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+async def test_tcp_takeover_aborts_motion_and_queue_before_new_banner() -> None:
+    world, engine = _make_engine(time_scale=1)
+    async with _running_server(engine) as server:
+        old, first = await asyncio.open_connection("127.0.0.1", server.bound_port)
+        await old.readline()
+        first.write(b"M8\nG1 X200 F60\nM8\nG1 X300\n")
+        assert await old.readline() == b"ok\r\n"
+        while world.gantry.status != "Run":
+            await asyncio.sleep(0)
+        assert world.gantry.z_down
+        new, second = await asyncio.open_connection("127.0.0.1", server.bound_port)
+        try:
+            assert b"Grbl 1.1h" in await new.readline()
+            assert world.grbl_connected
+            assert world.gantry.status == "Idle"
+            assert not world.gantry.z_down
+            assert world.gantry.feedrate == 0
+            assert await old.read() == b""
+            second.write(b"G1 X3 F6000\nG4 P0.02\n")
+            assert await new.readline() == b"ok\r\n"
+            assert await new.readline() == b"ok\r\n"
+            assert world.gantry.x_mm == 3
+            assert not world.gantry.z_down
+        finally:
+            first.close()
+            second.close()
+            await asyncio.gather(first.wait_closed(), second.wait_closed())
 
 
 async def test_grbl_homing_dwell_coolant_and_unknown() -> None:

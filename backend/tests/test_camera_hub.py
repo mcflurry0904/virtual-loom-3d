@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from virtual_loom.app import create_app
@@ -14,6 +15,27 @@ from virtual_loom.schemas import (
     VirtualRackConfig,
 )
 from virtual_loom.stage_bus import pack_binary_frame
+
+
+@pytest.mark.parametrize(
+    ("request_origin", "expected"),
+    [
+        ("https://rack.example:9898", "https://rack.example:9898"),
+        ("http://0.0.0.0:8770", "http://127.0.0.1:8770"),
+    ],
+)
+def test_list_cameras_uses_request_origin_for_wildcard_bind(
+    request_origin: str, expected: str
+) -> None:
+    rack = VirtualRackConfig(cameras={"sentry": CameraConfig(role="overhead_sentry")})
+    rack.server.host = "0.0.0.0"
+    app = create_app(rack_config=rack, start_grbl_server=False, start_sim_loop=False)
+    with TestClient(app, base_url=request_origin) as client:
+        camera = client.get("/api/cameras").json()["cameras"][0]
+        base = f"{expected}/api/cameras/sentry"
+        assert camera["snapshot_url"] == f"{base}/snapshot.jpg"
+        assert camera["mjpeg_url"] == f"{base}/stream.mjpg"
+        assert client.get(camera["snapshot_url"]).status_code == 200
 
 
 def _make_client() -> TestClient:
@@ -58,6 +80,8 @@ def test_camera_placeholder_and_ws_binary_upload() -> None:
         with client.websocket_connect("/ws/stage") as ws:
             init_msg = ws.receive_json()
             assert init_msg["type"] == "world_init"
+            mock = client.app.state.adapters.get("phone_01")
+            original = mock.get_latest_frame_jpeg()
 
             ws.send_bytes(packet)
             ws.send_json(
@@ -70,6 +94,7 @@ def test_camera_placeholder_and_ws_binary_upload() -> None:
             upd = ws.receive_json()
             assert upd["type"] == "slots_updated"
             assert upd["slots"][0]["mock_mode"] == "feed_scroll"
+            assert mock.get_latest_frame_jpeg() != original
 
         r1 = client.get("/api/cameras/sentry/snapshot.jpg")
         assert r1.status_code == 200

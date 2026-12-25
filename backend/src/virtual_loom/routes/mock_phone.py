@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 from typing import Any
 
@@ -43,11 +44,14 @@ class MockPhoneHub:
 
 
 def _render_mock_phone_html(slot_id: str, width: int, height: int) -> str:
+    label = html.escape(slot_id)
+    # HTML parses the script end tag before JavaScript interprets string escapes.
+    js_slot_id = json.dumps(slot_id).replace("<", "\\u003c")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Mock Phone - {slot_id}</title>
+  <title>Mock Phone - {label}</title>
   <style>
     body {{
       margin: 0; padding: 16px; background: #F7F8FA; color: #111827;
@@ -66,9 +70,10 @@ def _render_mock_phone_html(slot_id: str, width: int, height: int) -> str:
   </style>
 </head>
 <body>
-  <div class="bar" id="info">{slot_id} ({width}x{height}) | taps: 0</div>
+  <div class="bar" id="info">{label} ({width}x{height}) | taps: 0</div>
   <canvas id="screen" width="{width}" height="{height}"></canvas>
   <script>
+    const slotId = {js_slot_id};
     const canvas = document.getElementById("screen");
     const ctx = canvas.getContext("2d");
     const info = document.getElementById("info");
@@ -108,7 +113,7 @@ def _render_mock_phone_html(slot_id: str, width: int, height: int) -> str:
     draw();
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${{proto}}//${{location.host}}/ws/mock-phone/{slot_id}`);
+    const ws = new WebSocket(`${{proto}}//${{location.host}}/ws/mock-phone/${{encodeURIComponent(slotId)}}`);
     ws.onmessage = (ev) => {{
       const msg = JSON.parse(ev.data);
       if (msg.type === "touch") {{
@@ -123,7 +128,7 @@ def _render_mock_phone_html(slot_id: str, width: int, height: int) -> str:
           taps += 1;
           activePt = null;
         }}
-        info.textContent = `{slot_id} ({width}x{height}) | taps: ${{taps}} | (${{msg.u}}, ${{msg.v}})`;
+        info.textContent = `${{slotId}} ({width}x{height}) | taps: ${{taps}} | (${{msg.u}}, ${{msg.v}})`;
         draw();
       }}
     }};
@@ -165,19 +170,27 @@ async def mock_phone_ws(websocket: WebSocket, slot_id: str) -> None:
     hub.add(slot_id, websocket)
     try:
         while True:
-            raw = await websocket.receive_text()
-            data = json.loads(raw)
-            if data.get("type") == "pointer":
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+            raw = message.get("text")
+            if raw is None:
+                continue
+            try:
+                data = json.loads(raw)
+                if not isinstance(data, dict) or data.get("type") != "pointer":
+                    continue
                 action = data.get("action")
-                if action in ("down", "move", "up"):
-                    adapter = adapters.get(slot_id)
-                    if isinstance(adapter, WebMockAdapter):
-                        await adapter.inject_touch(
-                            action,
-                            int(data.get("u", 0)),
-                            int(data.get("v", 0)),
-                            0,
-                        )
+                if action not in ("down", "move", "up"):
+                    continue
+                if isinstance(data.get("u"), bool) or isinstance(data.get("v"), bool):
+                    continue
+                u, v = int(data["u"]), int(data["v"])
+            except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+                continue
+            adapter = adapters.get(slot_id)
+            if isinstance(adapter, WebMockAdapter):
+                await adapter.inject_touch(action, u, v, 0)
     except WebSocketDisconnect:
         pass
     finally:

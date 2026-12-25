@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -32,6 +33,8 @@ from virtual_loom.schemas import GCodeLogEntry, MachineConfig, VirtualRackConfig
 from virtual_loom.stage_bus import StageBus
 from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
@@ -170,19 +173,36 @@ async def _simulation_loop(
 ) -> None:
     period = 1.0 / max(1, world.rack_config.simulation.tick_hz)
     next_tick = last_power = time.perf_counter()
-    while True:
-        await engine.wait_for_step(next_tick)
-        now = time.perf_counter()
-        publish = now >= next_tick
-        if publish:
-            # Keep the original cadence, skipping missed frames after a long stall.
-            next_tick += (1 + int((now - next_tick) / period)) * period
-        await engine.step(publish=publish)
-        if now - last_power >= 1.0:
-            world.step_power_thermal(now - last_power)
-            last_power = now
-            await stage_bus.broadcast_json(
-                {"type": "power_tick", **world.get_power_summary().model_dump()}
-            )
-        # Give the GRBL worker a chance to start a queued segment before sleeping.
-        await asyncio.sleep(0)
+    try:
+        while True:
+            try:
+                await engine.wait_for_step(next_tick)
+            except Exception:
+                logger.exception("Simulation timer failed, retrying at the next sample")
+                await asyncio.sleep(period)
+
+            now = time.perf_counter()
+            publish = now >= next_tick
+            if publish:
+                # Keep the original cadence, skipping missed frames after a long stall.
+                next_tick += (1 + int((now - next_tick) / period)) * period
+            try:
+                await engine.step(publish=publish)
+            except Exception:
+                logger.exception("Simulation step failed")
+                await asyncio.sleep(period)
+
+            if now - last_power >= 1.0:
+                elapsed = now - last_power
+                last_power = now
+                try:
+                    world.step_power_thermal(elapsed)
+                    await stage_bus.broadcast_json(
+                        {"type": "power_tick", **world.get_power_summary().model_dump()}
+                    )
+                except Exception:
+                    logger.exception("Power update failed")
+            # Give the GRBL worker a chance to start a queued segment before sleeping.
+            await asyncio.sleep(0)
+    finally:
+        engine.stop()

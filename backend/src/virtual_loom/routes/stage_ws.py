@@ -8,7 +8,6 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from virtual_loom.adapters import DeviceAdapterManager
-from virtual_loom.adapters.web_mock import WebMockAdapter
 from virtual_loom.camera_hub import CameraHub
 from virtual_loom.grbl_server import GrblMotionEngine
 from virtual_loom.stage_bus import StageBus, unpack_binary_frame
@@ -84,10 +83,9 @@ async def _handle_json_message(
         if mode in ("target_grid", "feed_scroll"):
             slot = world.get_slot(slot_id)
             if slot is not None:
-                world.slots[slot_id] = slot.model_copy(update={"mock_mode": mode})
-                adapter = adapters.get(slot_id)
-                if isinstance(adapter, WebMockAdapter):
-                    adapter.mode = mode
+                updated = slot.model_copy(update={"mock_mode": mode})
+                world.slots[slot_id] = updated
+                await adapters.ensure_slot(updated)
                 await bus.broadcast_json(
                     {
                         "type": "slots_updated",

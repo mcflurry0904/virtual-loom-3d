@@ -22,22 +22,23 @@ export class StageSocketClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.notifyConnection(true);
     };
 
     ws.onmessage = (ev: MessageEvent) => {
-      if (typeof ev.data !== "string") return;
+      if (this.ws !== ws || typeof ev.data !== "string") return;
+      let parsed: StageServerMessage;
       try {
-        const parsed = JSON.parse(ev.data) as StageServerMessage;
-        for (const listener of this.messageListeners) {
-          listener(parsed);
-        }
+        parsed = JSON.parse(ev.data) as StageServerMessage;
       } catch {
-        // Ignore malformed messages
+        return;
       }
+      for (const listener of this.messageListeners) listener(parsed);
     };
 
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.notifyConnection(false);
       this.ws = null;
       if (!this.closedByUser) {

@@ -65,6 +65,11 @@ function finish(color: number, metalness: number, roughness: number) {
   return new THREE.MeshStandardMaterial({ color, metalness, roughness });
 }
 
+function treeRoot(node: THREE.Object3D) {
+  while (node.parent) node = node.parent;
+  return node;
+}
+
 // Kept per machine, so replacing a rack never disposes another rack's materials.
 export class Hardware {
   readonly alloy = finish(0xc4cad4, 0.66, 0.32);
@@ -76,15 +81,30 @@ export class Hardware {
   readonly black = finish(0x222d39, 0.38, 0.39);
   readonly rubber = finish(0x18232e, 0.06, 0.72);
   readonly socket = finish(0x101622, 0.22, 0.68);
-  private readonly sections = new Map<number, THREE.BufferGeometry>();
-  private readonly cylinders = new Map<number, THREE.BufferGeometry>();
+  // Frame, boom and carriage are batched before they share a scene tree.
+  private readonly shapes = new WeakMap<THREE.Object3D, Map<string, THREE.BufferGeometry>>();
+
+  private shape(parent: THREE.Object3D, key: string, create: () => THREE.BufferGeometry) {
+    const root = treeRoot(parent);
+    let cache = this.shapes.get(root);
+    if (!cache) {
+      cache = new Map();
+      this.shapes.set(root, cache);
+    }
+    const existing = cache.get(key);
+    if (existing) return existing;
+    const geometry = create();
+    cache.set(key, geometry);
+    const evict = () => {
+      cache.delete(key);
+      geometry.removeEventListener("dispose", evict);
+    };
+    geometry.addEventListener("dispose", evict);
+    return geometry;
+  }
 
   beam(parent: THREE.Object3D, axis: Axis, length: number, ...p: Point): void {
-    let geo = this.sections.get(length);
-    if (!geo) {
-      geo = profile2020(length);
-      this.sections.set(length, geo);
-    }
+    const geo = this.shape(parent, `beam:${length}`, () => profile2020(length));
     const rail = part(parent, geo, this.extrusion, ...p);
     if (axis === "x") rail.rotation.y = Math.PI / 2;
     if (axis === "y") rail.rotation.x = -Math.PI / 2;
@@ -97,11 +117,7 @@ export class Hardware {
 
   round(parent: THREE.Object3D, mat: THREE.Material, radius: number, length: number,
         pos: Point, axis: Axis = "y", sides = 24) {
-    let geometry = this.cylinders.get(sides);
-    if (!geometry) {
-      geometry = new THREE.CylinderGeometry(1, 1, 1, sides);
-      this.cylinders.set(sides, geometry);
-    }
+    const geometry = this.shape(parent, `round:${sides}`, () => new THREE.CylinderGeometry(1, 1, 1, sides));
     const mesh = part(parent, geometry, mat, ...pos);
     mesh.scale.set(radius, length, radius);
     if (axis === "x") mesh.rotation.z = -Math.PI / 2;
@@ -118,6 +134,21 @@ export class Hardware {
     this.round(parent, this.black, r * 1.16, 0.55, at(0.27), axis, 16);
     this.round(parent, this.steel, r, 1.65, at(1.35), axis, 16);
     this.round(parent, this.socket, r * 0.53, 0.08, at(2.19), axis, 6);
+  }
+}
+
+function mergeMeshes(meshes: THREE.Mesh[], inverse: THREE.Matrix4, keepUV: boolean) {
+  const geometries: THREE.BufferGeometry[] = [];
+  try {
+    for (const mesh of meshes) {
+      const geo = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
+      geometries.push(geo);
+      if (!keepUV) geo.deleteAttribute("uv");
+      geo.applyMatrix4(inverse.clone().multiply(mesh.matrixWorld));
+    }
+    return mergeGeometries(geometries);
+  } finally {
+    for (const geometry of geometries) geometry.dispose();
   }
 }
 
@@ -141,24 +172,31 @@ export function batchAssembly(root: THREE.Group, moving: Set<THREE.Object3D>): v
     object.children.forEach(collect);
   }
   root.children.forEach(collect);
-  for (const [mat, meshes] of batches) {
-    if (meshes.length < 2) continue;
-    const geometries = meshes.map(mesh => {
-      const geo = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
-      // Hardware uses untextured finishes, except where the material supplies a map.
-      if (!mat.map) geo.deleteAttribute("uv");
-      geo.applyMatrix4(inverse.clone().multiply(mesh.matrixWorld));
-      return geo;
-    });
-    const merged = mergeGeometries(geometries);
-    if (!merged) continue;
-    for (const mesh of meshes) {
-      for (const child of [...mesh.children]) root.attach(child);
-      mesh.removeFromParent();
+  const retired = new Set<THREE.BufferGeometry>();
+  try {
+    for (const [mat, meshes] of batches) {
+      if (meshes.length < 2) continue;
+      const merged = mergeMeshes(meshes, inverse, !!mat.map);
+      if (!merged) continue;
+      for (const mesh of meshes) {
+        for (const child of [...mesh.children]) root.attach(child);
+        mesh.removeFromParent();
+        retired.add(mesh.geometry);
+      }
+      const batch = new THREE.Mesh(merged, mat);
+      batch.castShadow = batch.receiveShadow = true;
+      root.add(batch);
     }
-    const batch = new THREE.Mesh(merged, mat);
-    batch.castShadow = batch.receiveShadow = true;
-    root.add(batch);
+  } finally {
+    // A moving pivot, a sibling assembly or a failed batch may still use a source.
+    if (retired.size) {
+      treeRoot(root).traverse(node => {
+        if (node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points) {
+          retired.delete(node.geometry);
+        }
+      });
+      for (const geometry of retired) geometry.dispose();
+    }
   }
 }
 
