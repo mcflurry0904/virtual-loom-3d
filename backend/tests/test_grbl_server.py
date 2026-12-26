@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import sys
 import threading
 import time
@@ -155,6 +156,49 @@ async def test_quantized_ticks_carry_time_between_moves(monkeypatch: pytest.Monk
     assert world.gantry.x_mm == 10.0
 
 
+@pytest.mark.parametrize("late_wake", [True, False], ids=["timer", "dispatch"])
+@pytest.mark.parametrize(
+    ("scale", "lag"),
+    [
+        (1.0, 0.080),
+        (0.5, 0.016),  # Under half a 40 ms move, but over the 15 ms wall-clock cap.
+        (2.0, 0.006),  # Under 15 ms, but over half a 10 ms move.
+    ],
+)
+async def test_stall_does_not_compress_following_moves(
+    monkeypatch: pytest.MonkeyPatch, late_wake: bool, scale: float, lag: float
+) -> None:
+    world, engine = _make_engine(time_scale=scale)
+    now = 1000.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    first = asyncio.create_task(engine.execute_line("G1 X2 F6000"))
+    await asyncio.sleep(0)
+    now += 0.020 / scale + 1e-9
+    if late_wake:
+        now += lag
+    await engine.step()
+    assert await asyncio.wait_for(first, 1) == "ok\r\n"
+    if not late_wake:
+        now += lag
+
+    # Six 20 ms segments with varying feed. Check velocity within each segment,
+    # not just the total time (which would hide a burst of instant completions).
+    for distance in (1, 2, 3, 3, 2, 1):
+        start = world.gantry.x_mm
+        cmd = f"G1 X{start + distance} F{distance * 3000}"
+        move = asyncio.create_task(engine.execute_line(cmd))
+        await asyncio.sleep(0)
+        now += 0.010 / scale
+        await engine.step()
+        assert world.gantry.x_mm == pytest.approx(start + distance / 2)
+        assert world.gantry.status == "Run"
+        now += 0.010 / scale + 1e-9
+        await engine.step()
+        assert await asyncio.wait_for(move, 1) == "ok\r\n"
+        assert world.gantry.x_mm == start + distance
+        assert world.gcode_logs[-1].duration_ms == pytest.approx(20 / scale)
+
+
 async def test_tap_contact_excludes_engage_and_release_dwells() -> None:
     events: list[tuple[TouchAction, float]] = []
 
@@ -251,6 +295,31 @@ async def test_hold_does_not_count_paused_time_toward_dwell() -> None:
     assert world.gantry.status == "Run"
     await engine.step(0.011)
     assert await asyncio.wait_for(dwell, 1.0) == "ok\r\n"
+
+
+async def test_grbl_explicitly_enables_tcp_nodelay(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, engine = _make_engine()
+    spawn = GrblTcpServer._spawn_client
+
+    def accept_with_nagle(
+        server: GrblTcpServer, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        # asyncio can set NODELAY itself. Exercise the server even on those loops.
+        sock = writer.get_extra_info("socket")
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
+        spawn(server, reader, writer)
+
+    monkeypatch.setattr(GrblTcpServer, "_spawn_client", accept_with_nagle)
+    async with _running_server(engine) as server:
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
+        try:
+            assert b"Grbl 1.1h" in await reader.readline()
+            assert server._active_writer is not None
+            sock = server._active_writer.get_extra_info("socket")
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
 async def test_grbl_handshake_move_and_realtime_status() -> None:

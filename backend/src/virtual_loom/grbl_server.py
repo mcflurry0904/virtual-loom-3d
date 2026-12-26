@@ -7,6 +7,7 @@ import contextlib
 import logging
 import math
 import re
+import socket
 import sys
 import threading
 import time
@@ -22,10 +23,24 @@ if sys.platform == "win32":
     import ctypes
 
     _winmm = ctypes.WinDLL("winmm")
+    _kernel32 = ctypes.WinDLL("kernel32")
+    _kernel32.GetCurrentThread.restype = ctypes.c_void_p
+    _kernel32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _THREAD_PRIORITY_HIGHEST = 2
+
+    def _init_timer_worker() -> None:
+        # Only the interruptible wait runs here. Keep the process and asyncio
+        # thread at their usual priority, even under heavy scheduler contention.
+        thread = _kernel32.GetCurrentThread()
+        if not _kernel32.SetThreadPriority(thread, _THREAD_PRIORITY_HIGHEST):
+            logger.warning("Could not raise the Windows timer thread priority")
 
 logger = logging.getLogger(__name__)
 
 WELCOME_BANNER = "Grbl 1.1h ['$' for help]\r\n"
+
+_MAX_MOVE_LAG_SEC = 0.015
+_TIMER_JITTER_SEC = 0.002
 
 _COMMENT_PAREN_RE = re.compile(r"\([^)]*\)")
 _TOKEN_RE = re.compile(r"([A-Za-z])([+-]?\d+(?:\.\d+)?)")
@@ -99,7 +114,7 @@ class GrblMotionEngine:
 
         self._segment: _Segment | None = None
         self._z_timer: _ZTransition | None = None
-        self._previous_move: _Timer | None = None
+        self._previous_move_deadline: float | None = None
         self._wake: Callable[[], None] | None = None
         self._wake_at = 0.0
         self._wait_pool: ThreadPoolExecutor | None = None
@@ -152,7 +167,7 @@ class GrblMotionEngine:
     async def _set_z(self, down: bool, *, immediate: bool = False) -> None:
         """Start a mechanical transition without blocking the following G4."""
         g = self.world.gantry
-        self._previous_move = None
+        self._previous_move_deadline = None
         if down and g.status in ("Hold", "Alarm"):
             return
         actuator = self.world.machine_config.z_actuator
@@ -214,7 +229,9 @@ class GrblMotionEngine:
                     if self._wait_pool is None:
                         # Event.wait otherwise rounds short waits to ~16 ms on Windows.
                         self._wait_pool = ThreadPoolExecutor(
-                            max_workers=1, thread_name_prefix="grbl-timer"
+                            max_workers=1,
+                            thread_name_prefix="grbl-timer",
+                            initializer=_init_timer_worker,
                         )
                         self._high_resolution = _winmm.timeBeginPeriod(1) == 0
                         if not self._high_resolution:
@@ -244,7 +261,7 @@ class GrblMotionEngine:
         seg = self._segment
         if seg is None:
             # Don't spend a previous segment's overrun on a later, unrelated command.
-            self._previous_move = None
+            self._previous_move_deadline = None
         elif g.status == "Run":
             seg.timer.advance(now, scale, dt_sec)
             remaining = seg.timer.remaining_sec
@@ -252,7 +269,7 @@ class GrblMotionEngine:
             if remaining <= 0.0:
                 if move is not None:
                     g.x_mm, g.y_mm = move.end_x, move.end_y
-                    self._previous_move = seg.timer
+                    self._previous_move_deadline = seg.timer.deadline(scale)
                 g.feedrate = 0.0
                 g.status = "Idle"
                 self._segment = None
@@ -380,14 +397,21 @@ class GrblMotionEngine:
         await self._run_segment(dist / (feedrate / 60.0), move)
 
     async def _run_segment(self, duration_sec: float, move: _Move | None = None) -> None:
-        # Chain contiguous moves to the previous deadline, including any overrun
-        # and the time spent dispatching the next line. Each G4 gets its full wait.
-        previous = self._previous_move
-        self._previous_move = None
+        now = time.perf_counter()
+        timer = _Timer(duration_sec, now)
+        previous = self._previous_move_deadline
+        self._previous_move_deadline = None
         if move is not None and previous is not None:
-            timer = _Timer(duration_sec + previous.remaining_sec, previous.last)
-        else:
-            timer = _Timer(duration_sec, time.perf_counter())
+            # Real elapsed lag includes both a late wake and dispatch of the next line.
+            # Re-anchor after a stall or if catching up would eat over half a move.
+            scale = self.world.rack_config.simulation.time_scale
+            lag = now - previous
+            limit = min(_MAX_MOVE_LAG_SEC, duration_sec / scale / 2)
+            if scale > 1.0:
+                # Accelerated runs can have segments shorter than a timer tick.
+                limit = max(limit, _TIMER_JITTER_SEC)
+            if lag <= limit:
+                timer.remaining_sec -= lag * scale
         done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._segment = _Segment(timer, duration_sec, done, move)
         if self.world.gantry.status != "Hold":
@@ -442,6 +466,9 @@ class GrblTcpServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if self._active_writer is not None:
             self._active_writer.close()
         self._active_writer = writer
