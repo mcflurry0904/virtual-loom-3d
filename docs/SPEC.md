@@ -7,7 +7,7 @@
 ## 2. 核心功能清单
 
 ### 2.1 虚拟 GRBL 运动引擎
-- 监听本地 TCP `:8761`，兼容 GRBL 1.1h 文本流协议，能直接被 `loom-motion` 的 `GrblSerialTransport` 通过 `socket://127.0.0.1:8761` 连接。
+- 监听本地 TCP `:8761`，兼容 GRBL 1.1h 文本流协议，能直接被 `loom-gateway`（内置 `loom_gateway.motion`）的 `GrblSerialTransport` 通过 `socket://127.0.0.1:8761` 连接。
 - 支持指令：`G21`、`G90`、`G0`、`G1`、`G4 P<sec>`、`M3 S<val>`、`M5`、`M8`、`M9`、`$H`（回零），以及实时字符 `!`（暂停）、`~`（恢复）、`\x18`（软复位）、`?`（状态查询）。
 - 按 `machine.yaml` 里的 `rapid_travel` 速度和每行 `F` 进给率做 60Hz 线性插补，走完真实耗时后回复 `ok\r\n`。
 - 维护 Z 轴吸合/抬起状态与延迟；收到 `!` 或 `\x18` 时立即停止插补并抬起压头。
@@ -54,7 +54,7 @@
 
 - **不做物理碰撞引擎和流体仿真**：不引入 Cannon.js / Ammo.js，不算同步带弹性、步进电机丢步或风道气流。
 - **不做 Blender 静态整机**：机架由 Three.js 按毫米参数生成。可选的 CAD 零件按清单锚点挂接，继续使用实时运动和槽位数据。
-- **不做动作规划与防撞逻辑**：G-code 越界直接按收到的坐标移动（或由故障注入触发 `ALARM`），防撞校验归 `loom-motion` 的 `SafetyGuard`。
+- **不做动作规划与防撞逻辑**：G-code 越界直接按收到的坐标移动（或由故障注入触发 `ALARM`），防撞校验归 `loom-gateway`（`loom_gateway.motion`）的 `SafetyGuard`。
 - **不做业务调度与图像识别**：不内置 OCR、页面状态机、养号排班或 `trace_id` 管理。
 - **不强制同时启动 8 台安卓模拟器**：默认全用 `web_mock` 即可跑通完整 8 机闭环，按需把其中 1~2 个槽位切为安卓模拟器。
 

@@ -7,7 +7,7 @@
 ## 1. 虚拟 GRBL 运动协议（TCP `127.0.0.1:8761`）
 
 ### 1.1 连接与握手
-- `loom-motion` 的 `GrblSerialTransport` 使用 `pyserial.serial_for_url("socket://127.0.0.1:8761")` 连接。
+- `loom-gateway`（内置 `loom_gateway.motion`）的 `GrblSerialTransport` 使用 `pyserial.serial_for_url("socket://127.0.0.1:8761")` 连接。
 - TCP 连接建立后，服务端主动发送欢迎语：
   ```text
   Grbl 1.1h ['$' for help]\r\n
@@ -60,7 +60,7 @@
 | `POST /api/slots` | 新增或覆盖槽位（同 `slot_id` 时返回 409 或按 `upsert` 语义更新，建议 `PUT/PATCH` 更新、`POST` 新增；为兼容 `SlotRegistryDriver.upsert_slot`，`PUT /api/slots/{slot_id}` 必须支持存在则更新、不存在则创建） |
 | `PATCH /api/slots/{slot_id}` | 局部更新槽位尺寸、位姿、标定点或适配器 |
 | `DELETE /api/slots/{slot_id}` | 删除槽位（不存在返回 404） |
-| `GET /api/slots/export-phones-yaml` | 导出纯文本 `text/yaml`，格式与 `loom-motion` 的 `config/phones.yaml` 100% 兼容 |
+| `GET /api/slots/export-phones-yaml` | 导出纯文本 `text/yaml`，格式与 `loom-gateway`（`loom_gateway.motion`）的 `config/phones.yaml` 100% 兼容 |
 
 ### 2.2 槽位数据结构与几何换算规则
 ```json
@@ -100,7 +100,7 @@
 `adb_serial` 可省略。Android 目标默认为 `grpc://127.0.0.1:8554`，也接受 `host:port`。单独更新地址会重建连接。返回成功表示配置已应用，连接状态以 `GET /api/slots` 或舞台事件为准。`slot_index`、`adapter_connected` 与 `adapter_error` 为只读运行时字段。内置手机始终可用。用 `{"adapter_type":"web_mock","mock_mode":"target_grid"}` 或 `feed_scroll` 切回。导出的标定仍使用槽位档案分辨率。
 
 **坐标系约定（必须前后端统一）**：
-- 工作台物理坐标：原点 `(0, 0)` 在左上角（与 `loom-motion` 默认 `phones.yaml` 一致），`+X` 向右，`+Y` 向下（对应屏幕 `v` 增大的方向）。
+- 工作台物理坐标：原点 `(0, 0)` 在左上角（与 `loom-gateway` / `loom_gateway.motion` 默认 `phones.yaml` 一致），`+X` 向右，`+Y` 向下（对应屏幕 `v` 增大的方向）。
 - 3D 视口映射：Three.js 中 `X_3d = x_mm`，`Z_3d = y_mm`，`Y_3d = 高度`（桌面为 `0`，向上为正）。这样俯视图直接和物理坐标系重合，不需要做镜像翻转。
 - 四个角点顺序严格为：`[左上(0,0), 右上(W,0), 右下(W,H), 左下(0,H)]`。
 - `PATCH /api/slots/{slot_id}` 可提交 `{"profile_id":"android_budget_67"}`。机身中心为 `station_mm + (W/2 − 40, 86 − H/2)`，切换机型时同步重算四角。

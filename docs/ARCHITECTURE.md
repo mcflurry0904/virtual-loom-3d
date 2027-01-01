@@ -4,14 +4,14 @@
 
 ```text
              [weaver / loom-arena]
-               │              ▲
- (REST 控制 + WS 事件)    (数据面直连: MJPEG / Snapshot)
-               ▼              │
-      ┌─────────────────┐     │
-      │  loom-gateway   │     │
-      │   (端口 8760)    │     │
-      │ 内置 loom-motion │     │
-      └────────┬────────┘     │
+               │                   ▲
+ (REST 控制 + WS 事件)         (数据面直连: MJPEG / Snapshot)
+               ▼                   │
+      ┌──────────────────────────┐ │
+      │       loom-gateway       │ │
+      │        (端口 8760)       │ │
+      │ 内置 loom_gateway.motion │ │
+      └────────┬─────────────────┘ │
                │ (VirtualRackDriver)
        ┌───────┴──────────────────────┐
        ▼ (GRBL TCP: 8761)             ▼ (REST 代理: 8770)
