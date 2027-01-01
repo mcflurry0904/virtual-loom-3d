@@ -11,8 +11,6 @@ for (let i = 0; i < 256; i++) {
   LINEAR_TO_SRGB_LUT[i] = Math.min(255, Math.max(0, Math.round(srgb * 255)));
 }
 
-export type PreviewFrameCallback = (camId: "sentry" | "hand", dataUrl: string) => void;
-
 interface CameraStreamState {
   id: "sentry" | "hand";
   channelId: 0 | 1;
@@ -30,8 +28,7 @@ interface CameraStreamState {
 
 export class VirtualCameraRig implements CameraRigHook {
   private readonly streams: Record<"sentry" | "hand", CameraStreamState>;
-  private onPreview: PreviewFrameCallback | null = null;
-  private previewEnabled = false;
+  private captureActive = true;
   private disposed = false;
 
   constructor(configs?: Record<string, CameraConfig>) {
@@ -43,8 +40,6 @@ export class VirtualCameraRig implements CameraRigHook {
         fov_deg: 60,
         position_mm: [200, 200, 460],
         look_at_mm: [200, 200, 0],
-        glare_enabled: false,
-        noise_level: 0,
       }),
       hand: this.createStream("hand", 1, configs?.hand ?? {
         role: "eye_in_hand",
@@ -52,18 +47,12 @@ export class VirtualCameraRig implements CameraRigHook {
         fps: 15,
         fov_deg: 60,
         offset_from_head_mm: [0, 45.20386416120654, 78],
-        glare_enabled: false,
-        noise_level: 0,
       }),
     };
   }
 
-  public setOnPreview(cb: PreviewFrameCallback | null): void {
-    this.onPreview = cb;
-  }
-
-  public setPreviewEnabled(enabled: boolean): void {
-    this.previewEnabled = enabled;
+  public setCaptureActive(active: boolean): void {
+    this.captureActive = active;
   }
 
   public updateConfigs(configs: Record<string, CameraConfig>): void {
@@ -133,6 +122,7 @@ export class VirtualCameraRig implements CameraRigHook {
     nowMs: number,
     mounts: CameraMounts
   ): void {
+    if (!this.captureActive) return;
     for (const id of ["sentry", "hand"] as const) {
       const s = this.streams[id];
       const intervalMs = 1000 / Math.max(1, s.config.fps);
@@ -160,8 +150,9 @@ export class VirtualCameraRig implements CameraRigHook {
       s.camera.lookAt(look[0], look[2], look[1]);
     } else {
       const off = mounts.handOffset;
+      const target = s.config.look_at_offset_mm ?? mounts.handTarget;
       s.camera.position.set(gantry.x_mm + off[0], off[2], gantry.y_mm + off[1]);
-      s.camera.lookAt(gantry.x_mm, mounts.handTargetHeight, gantry.y_mm);
+      s.camera.lookAt(gantry.x_mm + target[0], target[2], gantry.y_mm + target[1]);
     }
 
     // Restore the main target immediately. The GPU can finish the copy in
@@ -195,35 +186,14 @@ export class VirtualCameraRig implements CameraRigHook {
       }
     }
 
-    // Optional noise
-    if (s.config.noise_level > 0) {
-      const amp = s.config.noise_level * 60;
-      for (let i = 0; i < dst.length; i += 4) {
-        const n = (Math.random() - 0.5) * amp;
-        dst[i] = Math.min(255, Math.max(0, dst[i] + n));
-        dst[i + 1] = Math.min(255, Math.max(0, dst[i + 1] + n));
-        dst[i + 2] = Math.min(255, Math.max(0, dst[i + 2] + n));
-      }
-    }
     s.ctx.putImageData(imgData, 0, 0);
-
-    // Optional glare highlight
-    if (s.config.glare_enabled) {
-      const grad = s.ctx.createLinearGradient(0, 0, w * 0.7, h * 0.7);
-      grad.addColorStop(0, "rgba(255,255,255,0.45)");
-      grad.addColorStop(0.5, "rgba(255,255,255,0.08)");
-      grad.addColorStop(1, "rgba(255,255,255,0)");
-      s.ctx.fillStyle = grad;
-      s.ctx.fillRect(0, 0, w, h);
-    }
 
     const blob = await new Promise<Blob | null>(resolve => s.canvas.toBlob(resolve, "image/jpeg", 0.88));
     if (!blob) return;
     const bytes = new Uint8Array(await blob.arrayBuffer());
     if (this.disposed || s.config !== config) return;
-    stageSocket.sendCameraFrame(s.channelId, ++s.frameId, tsMs, bytes, gantry.z_down ? 1 : 0);
-    if (this.previewEnabled && this.onPreview) {
-      this.onPreview(s.id, URL.createObjectURL(blob));
+    if (this.captureActive) {
+      stageSocket.sendCameraFrame(s.channelId, ++s.frameId, tsMs, bytes, gantry.z_down ? 1 : 0);
     }
   }
 

@@ -14,11 +14,18 @@ const { GantryBuilder } = await vite.ssrLoadModule("/src/scene/GantryBuilder.ts"
 const { PhoneSlotMesh } = await vite.ssrLoadModule("/src/scene/PhoneSlotMesh.ts");
 
 // A tiny self-contained GLB exercises the real loader without requiring loom-cog in CI.
-function boxGlb(min, max) {
-  const size = max.map((v, i) => v - min[i]);
-  const centre = min.map((v, i) => v + size[i] / 2);
-  const box = new THREE.BoxGeometry(...size).translate(...centre).toNonIndexed();
-  const positions = box.attributes.position;
+function boxGlb(min, max, extra = []) {
+  const vertices = [];
+  for (const [lo, hi] of [[min, max], ...extra]) {
+    const size = hi.map((v, i) => v - lo[i]);
+    const centre = lo.map((v, i) => v + size[i] / 2);
+    const box = new THREE.BoxGeometry(...size).translate(...centre).toNonIndexed();
+    vertices.push(...box.attributes.position.array);
+  }
+  const positions = new THREE.Float32BufferAttribute(vertices, 3);
+  const bounds = new THREE.Box3().setFromBufferAttribute(positions);
+  min = bounds.min.toArray();
+  max = bounds.max.toArray();
   const binary = Buffer.from(positions.array.buffer);
   const json = JSON.stringify({
     asset: { version: "2.0" }, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
@@ -39,9 +46,9 @@ function boxGlb(min, max) {
 function fixture(t, beforeAsset) {
   const assets = new Map();
   const parts = [];
-  function add(id, anchor, min, max, instances = [{}]) {
+  function add(id, anchor, min, max, instances = [{}], extra) {
     const glb_path = id + ".glb";
-    assets.set("/api/cog/assets/" + glb_path, boxGlb(min, max));
+    assets.set("/api/cog/assets/" + glb_path, boxGlb(min, max, extra));
     parts.push({
       part_id: id, anchor, glb_path,
       material_hint: {
@@ -55,10 +62,13 @@ function fixture(t, beforeAsset) {
   }
   add("deck_plate", "frame", [-30, -3, -30], [430, 0, 430]);
   add("sentry_cam_mount", "frame", [-27, 0, -40], [27, 6, 40], [{ position_mm: [200, 508, 200] }]);
-  add("z_carriage_plate", "carriage", [-27, -101.1, -16], [27, 42, -12]);
+  add("z_carriage_plate", "carriage", [-31.4, -101.1, -16], [31.4, 42, -12]);
   add("solenoid_mount", "carriage", [-23, -100.1, -12], [23, -66.1, -8]);
-  add("hand_cam_bracket", "carriage", [-27, -44.4, -12], [27, -26, 72]);
-  add("umbilical_anchor", "carriage", [-18, -42.25, -54.25], [18, -27.5, -16]);
+  // Two lands separated by a cable window, with the root below both.
+  add("hand_cam_bracket", "carriage", [-27, -40.4, -12], [-11, -36.4, 72], [{}], [
+    [[11, -40.4, -12], [27, -36.4, 72]], [[-23, -58, -12], [23, -40.4, -8]],
+  ]);
+  add("umbilical_anchor", "carriage", [-19, -58, -54.25], [19, -29.75, -16]);
   const stations = ["a", "b"].map((slot_id, i) => ({
     slot_id, instance_id: slot_id, position_mm: [44 + 104 * i, 0, 88], rotation_deg: [0, 0, 0],
   }));
@@ -82,15 +92,16 @@ function fixture(t, beforeAsset) {
         },
         fully_open_hardware_delta_mm: { phone_vise_jaw_x: { knob: [0, 0.7, 0] } },
         hardware_local: [{
-          name: "knob", parent_part_id: "phone_vise_jaw_x", head_center_mm: [-4.5, 6.5, 10],
-          diameter_mm: 7, head_depth_mm: 4, shaft_length_mm: 10,
-          bbox_center_mm: [-4.5, 1.5, 10], bbox_size_mm: [7, 14, 7],
+          name: "knob", parent_part_id: "phone_vise_jaw_x", head_center_mm: [-4.5, 6.7, 10],
+          diameter_mm: 7, head_depth_mm: 4, shaft_length_mm: 12,
+          drive: "hex_socket", thread: "M4", screw_axis: [0, -1, 0],
+          bbox_center_mm: [-4.5, 0.7, 10], bbox_size_mm: [7, 16, 7],
         }],
       } },
     },
     optics: {
       sentry_frame_mm: [200, 460, 200], hand_carriage_mm: [0, -68, 45.203864],
-      hand_cam_mount_face_carriage_mm: [0, -44.4, 45.203864],
+      hand_cam_mount_face_carriage_mm: [0, -40.4, 45.203864], hand_cam_standoff_mm: 4,
     },
   };
   const fetch = t.mock.method(globalThis, "fetch", async url => {
@@ -133,14 +144,41 @@ test("one actuator, seated PCB and both clear optical axes follow the v2 datums"
     root.updateMatrixWorld(true);
     assert.deepEqual(world(root.getObjectByName("solenoid_mount_0")).toArray(), [x, 146, y]);
     const tip = new THREE.Box3().setFromObject(root.getObjectByName("Z plunger"), true);
-    near(tip.min.y, height || 18);
+    near(tip.min.y, height || 21.9);
     near(tip.getCenter(new THREE.Vector3()).x, x);
     near(tip.getCenter(new THREE.Vector3()).z, y);
     const pcb = root.getObjectByName("Hand camera PCB");
     const board = pcb.children.find(m => m.material?.color.getHex() === 0x315953);
     const bracket = new THREE.Box3().setFromObject(root.getObjectByName("hand_cam_bracket_0"));
-    near(new THREE.Box3().setFromObject(board, true).max.y, bracket.min.y);
-    near(bracket.min.y, 101.6);
+    near(bracket.min.y, 88);
+    const pcbBox = new THREE.Box3().setFromObject(board, true);
+    near(pcbBox.max.y, 101.6);
+    near(pcbBox.min.y, 100);
+    near(pcbBox.max.x - pcbBox.min.x, 38);
+    near(pcbBox.max.z - pcbBox.min.z, 38);
+    const posts = pcb.getObjectByName("M3 camera standoffs");
+    assert.equal(posts.count, 4);
+    const positions = new Set();
+    for (let i = 0; i < posts.count; i++) {
+      const matrix = new THREE.Matrix4();
+      posts.getMatrixAt(i, matrix);
+      const box = new THREE.Box3().setFromBufferAttribute(posts.geometry.attributes.position)
+        .applyMatrix4(matrix.premultiply(posts.matrixWorld));
+      near(box.min.y, pcbBox.max.y);
+      near(box.max.y, 105.6);
+      near(box.max.x - box.min.x, 5);
+      const p = box.getCenter(new THREE.Vector3()).sub(world(pcb));
+      near(Math.abs(p.x), 17);
+      near(Math.abs(p.z), 17);
+      positions.add([Math.sign(p.x), Math.sign(p.z)].join());
+    }
+    assert.equal(positions.size, 4);
+    const actuator = root.getObjectByName("Fitted actuator");
+    for (const sign of [-1, 1]) {
+      const bolt = new THREE.Raycaster(new THREE.Vector3(x + sign * 13, 146 - 52, y),
+        new THREE.Vector3(0, 0, -1), 0, 12);
+      near(bolt.intersectObject(actuator)[0].point.z, y - 8 + 0.5 + 3.2 + 0.04);
+    }
     for (const [name, axis, origin, target] of [
       ["Sentry optics", [0, -1, 0], [200, 460, 200], [200, 0, 200]],
       ["Eye-in-hand optics", [0, 0, 1], [x, 78, y + 45.203864], [x, 13, y]],
@@ -155,6 +193,28 @@ test("one actuator, seated PCB and both clear optical axes follow the v2 datums"
     }
   }
   assert.equal(fetch.mock.callCount(), assets.size + 1);
+});
+
+test("the optical datums and post height can change independently of the flange", async t => {
+  const { manager, gantry, manifest } = fixture(t);
+  manifest.optics.hand_cam_standoff_mm = 6;
+  manifest.optics.hand_carriage_mm = [0, -70, 46];
+  manifest.optics.hand_cam_mount_face_carriage_mm[2] = 46;
+  await manager.load();
+  const pcb = gantry.root.getObjectByName("Hand camera PCB");
+  near(world(pcb).y, 99.6);
+  near(world(pcb).z, 46);
+  const posts = new THREE.Box3().setFromObject(pcb.getObjectByName("M3 camera standoffs"));
+  near(posts.min.y, 99.6);
+  near(posts.max.y, 105.6);
+  assert.deepEqual(gantry.mounts.handOffset, [0, 46, 76]);
+});
+
+test("a mount datum on the low flange is rejected before presenting the first frame", async t => {
+  const { manager, gantry, manifest } = fixture(t);
+  manifest.optics.hand_cam_mount_face_carriage_mm[1] = -58;
+  await assert.rejects(manager.load(), /camera face/);
+  assert.equal(gantry.root.getObjectByName("Cog frame"), undefined);
 });
 
 test("boom lands on the mast and both M5 heads face down under the camera plate", async t => {
@@ -184,7 +244,7 @@ test("fixed bases, moving jaws, display UVs and open positions survive replaceme
   const node = id => gantry.root.getObjectByName(id + "_0");
   const phone = phones.get("a");
   const base = node("phone_vise_base"), x = node("phone_vise_jaw_x"), y = node("phone_vise_jaw_y");
-  const knob = x.getObjectByName("M4 thumb screw");
+  const knob = x.getObjectByName("Vise knob");
   for (const [cutout, size, bezel, radius] of [
     ["pill", [71.5, 149.6, 8.25], [1.44, 1.44, 1.44, 1.44], 9],
     ["waterdrop", [76.5, 168, 8.9], [3.2, 2.6, 7.8, 2.6], 5],
@@ -327,13 +387,13 @@ function wiredFixture(t) {
   const fixtureData = fixture(t);
   const { add, manifest } = fixtureData;
   add("y_rail_harness_clip", "frame", [-20, -52, -18], [0, 8, 18], [{ position_mm: [431, 110, 156] }]);
-  add("open_electronics_mount", "frame", [-80, 0, -60], [148, 6, 94], [{ position_mm: [340, -110, 365] }]);
+  add("open_electronics_mount", "frame", [-89, 0, -60], [151, 6, 94], [{ position_mm: [331, -110, 365] }]);
   manifest.wiring = {
     space: "frame", unit: "mm", up_axis: "Y", reference_xy_mm: [200, 200],
     umbilical_flat: {
-      id: "umbilical_flat", section_mm: [12, 4], strip_mm: 0.5, length_mm: 1259.663706,
+      id: "umbilical_flat", section_mm: [12, 4], strip_mm: 0.15, length_mm: 1249.263706,
       points_mm: [[200,110,156],[91.5,110,156],[91.5,70,156],[420,70,156],[420,60,156],[420,38,156],
-        [486,38,156],[486,18,156],[486,18,40],[486,-22,40],[486,-22,405],[486,-102,405],[468,-102,405]],
+        [478,38,156],[478,18,156],[478,18,40],[478,-22,40],[478,-22,405],[478,-102,405],[462.4,-102,405]],
       motion_xy_coefficients: [[1,1],[0.5,1],[0.5,1],[0,1],[0,1],[0,1],[0,1],[0,1],[0,0.5],[0,0.5],[0,0],[0,0],[0,0]],
       folds: [{ tangent_indices: [1,2], radius_mm: 20, outward: [-1,0,0] },
         { tangent_indices: [8,9], radius_mm: 20, outward: [0,0,-1] }],
@@ -344,9 +404,9 @@ function wiredFixture(t) {
       id: "a_charge", slot_id: "a", port_index: 0, through_deck_index: 2,
       slot_center_mm: [40.5,0,178], aperture_mm: [14,6], section_mm: [3,3],
       points_mm: [[39.75,8.625,174],[39.75,8.625,178],[39.75,0,178],[39.75,-36,178],
-        [39.75,-36,285],[354,-36,285],[354,-17,285],[354,-17,378],[354,-45.5,378]],
+        [39.75,-36,285],[345,-36,285],[345,-17,285],[345,-17,378],[345,-43.5,378]],
     }],
-    motor_cables: [{ id: "motor", section_mm: [4,4], points_mm: [[245,-55,344],[260,-55,344]] }],
+    motor_cables: [{ id: "motor", section_mm: [4,4], points_mm: [[227,-55,344],[242,-55,344]] }],
     sentry_cable: { id: "sentry", section_mm: [4,4], points_mm: [[430,-49,320],[420,-49,320]] },
   };
   return fixtureData;
@@ -374,13 +434,13 @@ test("moving clip and both R20 folds follow independent axes without reallocatin
     near(length, initial);
     // The six radiused corners shorten the sharp-corner polyline slightly.
     assert.ok(Math.abs(length / manifest.wiring.umbilical_flat.length_mm - 1) < 0.015);
-    for (const pt of [[x,110,y-44],[x/2-28.5,90,y-44],[420,60,y-44],[486,-2,y/2-80],[468,-102,405]]) {
+    for (const pt of [[x,110,y-44],[x/2-28.5,90,y-44],[420,60,y-44],[478,-2,y/2-80],[462.4,-102,405]]) {
       const target = new THREE.Vector3(...pt);
       assert.ok(centers.some(c => c.distanceTo(target) < 1e-4), pt.join());
     }
     const aperture = new THREE.Box3().setFromPoints(Array.from({length:8}, (_,i) => vertex(i)));
-    near(aperture.max.y - aperture.min.y, 3.5);
-    near(aperture.max.z - aperture.min.z, 11);
+    near(aperture.max.y - aperture.min.y, 4);
+    near(aperture.max.z - aperture.min.z, 12);
   }
   const version = p.version;
   gantry.updatePose(200, 200, true);
@@ -390,9 +450,55 @@ test("moving clip and both R20 folds follow independent axes without reallocatin
   }
   near(new THREE.Box3().setFromObject(lookup("open_electronics_mount_0")).min.y, -110);
   const modules = new THREE.Box3().setFromObject(lookup("Open electronics"), true);
-  assert.ok(modules.min.y >= -110 && modules.max.y < -40);
+  near(modules.min.y, -110);
+  near(modules.max.y, -30.5);
   assert.equal(lookup("Axial impeller"), undefined);
   assert.equal(lookup("Power controller"), undefined);
+});
+
+test("only the named frame clip follows Y at a non-default reference pose", async t => {
+  const { manager, gantry, manifest } = wiredFixture(t);
+  const clipPart = manifest.parts.find(p => p.part_id === "y_rail_harness_clip");
+  const first = clipPart.instances[0];
+  clipPart.instances.push({ ...first, instance_id: "selected", position_mm: [431, 110, 116] });
+  manifest.wiring.umbilical_flat.clip_instance = "selected";
+  manifest.wiring.reference_xy_mm = [130, 160];
+  await manager.load();
+  const clip = gantry.root.getObjectByName("selected");
+  const fixed = gantry.root.getObjectByName(first.instance_id);
+  const rack = gantry.root.getObjectByName(manifest.wiring.umbilical_flat.rack_instance);
+  for (const [x, y] of [[0, 160], [400, 160], [400, 215], [0, 215], [0, 0], [0, 160]]) {
+    gantry.updatePose(x, y, false);
+    assert.deepEqual(clip.position.toArray(), [431, 110, 116 + y - 160]);
+    assert.deepEqual(world(fixed).toArray(), first.position_mm);
+    assert.deepEqual(world(rack).toArray(), [331, -110, 365]);
+  }
+});
+
+test("two complete mounts dispose every shared buffer, texture and material exactly once", async t => {
+  for (let pass = 0; pass < 2; pass++) {
+    const { manager, gantry, phones } = wiredFixture(t);
+    await manager.load();
+    for (const phone of phones.values()) phone.group.removeFromParent();
+    const resources = new Map();
+    const record = obj => {
+      if (!obj || resources.has(obj)) return;
+      resources.set(obj, 0);
+      obj.addEventListener("dispose", () => resources.set(obj, resources.get(obj) + 1));
+    };
+    gantry.root.traverse(obj => {
+      if (obj.isInstancedMesh) record(obj);
+      record(obj.geometry);
+      for (const mat of [obj.material].flat()) {
+        record(mat);
+        record(mat?.map);
+      }
+    });
+    manager.dispose();
+    gantry.dispose();
+    assert.equal(gantry.syncWiring, undefined);
+    for (const [resource, count] of resources) assert.equal(count, 1, resource.type);
+  }
 });
 
 test("charging plug follows profile changes and the stationary run terminates at the same header", async t => {
@@ -410,7 +516,7 @@ test("charging plug follows profile changes and the stationary run terminates at
   near(world(plug).distanceTo(new THREE.Vector3(42.25, 8.95, 174)), 0);
   assert.equal(disposal.mock.callCount(), 1);
   const path = lead.geometry.parameters.path;
-  near(path.getPoint(1).distanceTo(new THREE.Vector3(354,-45.5,378)), 0);
+  near(path.getPoint(1).distanceTo(new THREE.Vector3(345,-43.5,378)), 0);
   phones.delete("a");
   manager.sync();
   assert.equal(cable.visible, false);

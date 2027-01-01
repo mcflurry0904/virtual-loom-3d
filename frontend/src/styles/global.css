@@ -23,6 +23,61 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.top-bar {
+  height: 44px;
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--border-default);
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.top-bar-left,
+.top-bar-center {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.top-bar-title {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.z-badge {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -43,48 +98,11 @@ body,
   border-color: var(--border-strong);
 }
 
-.btn-primary {
-  background: var(--accent-blue);
-  border-color: var(--accent-blue);
-  color: #FFFFFF;
-}
-
-.btn-primary:hover {
-  background: var(--accent-blue-hover);
-  border-color: var(--accent-blue-hover);
-}
-
-.btn-danger {
-  color: var(--status-red);
-  border-color: #FECACA;
-  background: var(--status-red-soft);
-}
-
-.btn-danger:hover {
-  background: #FEE2E2;
-}
-
-.input,
-.select {
-  width: 100%;
-  padding: 5px 8px;
-  font-size: 12px;
-  border: 1px solid var(--border-default);
-  border-radius: 5px;
-  background: var(--bg-page);
-  color: var(--text-primary);
-}
-
-.input:focus,
-.select:focus {
-  outline: none;
-  border-color: var(--accent-blue);
-}
-
 .stage-viewport {
   position: relative;
   flex: 1;
   min-width: 0;
+  min-height: 0;
   background: var(--bg-page);
 }
 .stage-canvas {
@@ -102,37 +120,11 @@ body,
   gap: 10px;
   color: var(--text-secondary);
 }
-/* Keep the initial HTML message aligned with the viewport while JS loads. */
-#root > .stage-message { inset: 44px 340px 0 0; }
+/* Keep the initial HTML message aligned with the full-width viewport while JS loads. */
+#root > .stage-message { inset: 44px 0 0 0; }
 .stage-notice {
   position: absolute;
   left: 12px;
   top: 12px;
   color: var(--text-secondary);
 }
-
-.slots-panel { display: grid; gap: 9px; }
-.slots-actions, .slot-heading, .slot-selects {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  justify-content: space-between;
-}
-.slots-actions { font-size: 12px; color: var(--text-secondary); }
-.slot-card {
-  display: grid;
-  gap: 7px;
-  padding: 10px;
-  background-color: var(--bg-page);
-  border: 1px solid var(--border-default);
-  border-radius: 6px;
-}
-.slot-heading a { color: var(--accent-blue); text-decoration: none; font-size: 12px; }
-.slot-heading a:hover { text-decoration: underline; }
-.slot-heading strong { margin-right: auto; font-size: 13px; }
-.slot-finish { width: 10px; height: 14px; border-radius: 3px; }
-.slot-selects select { min-width: 0; padding: 5px; }
-.slot-selects select:last-child { width: 86px; flex: none; }
-.slot-meta { font-size: 11px; color: var(--text-secondary); }
-.slot-delete { padding: 0 4px; border: 0; color: var(--text-secondary); font-size: 16px; }
-.slot-delete:hover, .slots-panel [role=alert] { color: var(--status-red); }

@@ -9,8 +9,9 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -29,7 +30,7 @@ from virtual_loom.routes import (
     stage_ws_router,
 )
 from virtual_loom.routes.mock_phone import MockPhoneHub
-from virtual_loom.schemas import GCodeLogEntry, MachineConfig, VirtualRackConfig
+from virtual_loom.schemas import MachineConfig, VirtualRackConfig
 from virtual_loom.stage_bus import StageBus
 from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
@@ -70,7 +71,7 @@ def create_app(
         )
         await mock_phone_hub.broadcast(slot_id, {"type": "touch", **touch})
 
-    adapters = DeviceAdapterManager(touch_listener=on_touch_event)
+    adapters = DeviceAdapterManager(touch_listener=on_touch_event, bus=stage_bus)
     touch_router = TouchRouter(world, adapters)
 
     async def on_tick() -> None:
@@ -85,14 +86,10 @@ def create_app(
             }
         )
 
-    async def on_log(entry: GCodeLogEntry) -> None:
-        await stage_bus.broadcast_json({"type": "gcode_log", **entry.model_dump()})
-
     grbl_engine = GrblMotionEngine(
         world=world,
         touch_router=touch_router,
         on_tick=on_tick,
-        on_log=on_log,
     )
     grbl_server = GrblTcpServer(
         grbl_engine,
@@ -108,7 +105,7 @@ def create_app(
 
         sim_task: asyncio.Task[None] | None = None
         if start_sim_loop:
-            sim_task = asyncio.create_task(_simulation_loop(grbl_engine, world, stage_bus))
+            sim_task = asyncio.create_task(_simulation_loop(grbl_engine, world))
 
         try:
             yield
@@ -129,6 +126,13 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def no_store_index(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        if request.url.path in ("/", "/index.html"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     app.state.world = world
     app.state.adapters = adapters
@@ -169,7 +173,6 @@ def create_app(
 async def _simulation_loop(
     engine: GrblMotionEngine,
     world: WorldState,
-    stage_bus: StageBus,
 ) -> None:
     period = 1.0 / max(1, world.rack_config.simulation.tick_hz)
     next_tick = last_power = time.perf_counter()
@@ -197,9 +200,6 @@ async def _simulation_loop(
                 last_power = now
                 try:
                     world.step_power_thermal(elapsed)
-                    await stage_bus.broadcast_json(
-                        {"type": "power_tick", **world.get_power_summary().model_dump()}
-                    )
                 except Exception:
                     logger.exception("Power update failed")
             # Give the GRBL worker a chance to start a queued segment before sleeping.

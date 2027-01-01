@@ -18,11 +18,6 @@ export interface SlotPose {
   yaw_deg: number;
 }
 
-export interface CalibrationPoints {
-  pixel: [number, number][];
-  physical_mm: [number, number][];
-}
-
 export type MockMode = "target_grid" | "feed_scroll";
 
 export interface SlotState {
@@ -33,15 +28,14 @@ export interface SlotState {
   cutout: "pill" | "waterdrop" | "punch_hole" | "none";
   finish: string;
   slot_id: string;
-  model_name: string;
+  slot_index: number;
   adapter_type: string;
   adapter_target: string;
+  adb_serial: string | null;
+  adapter_connected: boolean;
   physical_size_mm: [number, number, number];
   screen_resolution: [number, number];
   pose: SlotPose;
-  safe_margin_mm: number;
-  calibration_points: CalibrationPoints;
-  pose_drifted: boolean;
   mock_mode: MockMode;
 }
 
@@ -53,47 +47,17 @@ export interface CameraConfig {
   position_mm?: [number, number, number] | null;
   look_at_mm?: [number, number, number] | null;
   offset_from_head_mm?: [number, number, number] | null;
-  glare_enabled: boolean;
-  noise_level: number;
-}
-
-export interface PowerSlotState {
-  slot_id: string;
-  charging: boolean;
-  battery_pct: number;
-  temp_c: number;
-}
-
-export interface PowerSummary {
-  fan_rpm: number;
-  ambient_temp_c: number;
-  slots: Record<string, PowerSlotState>;
-}
-
-export interface FaultConfig {
-  grbl_timeout_next: boolean;
-  grbl_alarm_after_lines: number | null;
-  touch_drop_rate: number;
-}
-
-export interface GCodeLogEntry {
-  ts_ms: number;
-  line: string;
-  response: string;
-  duration_ms: number;
+  look_at_offset_mm?: [number, number, number] | null;
 }
 
 export interface WorldInitMessage {
   type: "world_init";
-  device_profiles: Record<string, string>;
-  stations: Record<string, string>;
   machine: { work_area_mm: WorkArea };
   gantry: GantryState;
   grbl_connected: boolean;
   slots: SlotState[];
   cameras: Record<string, CameraConfig>;
-  power: PowerSummary;
-  faults: FaultConfig;
+  capture_active?: boolean;
 }
 
 export interface StateTickMessage {
@@ -118,8 +82,6 @@ export type StageServerMessage =
   | WorldInitMessage
   | StateTickMessage
   | MockPhoneTouchMessage
-  | ({ type: "gcode_log" } & GCodeLogEntry)
   | { type: "slots_updated"; slots: SlotState[] }
-  | ({ type: "power_tick" } & PowerSummary)
   | { type: "camera_config_updated"; cam_id: string; config: CameraConfig }
-  | { type: "faults_updated"; faults: FaultConfig };
+  | { type: "capture_role"; active: boolean };

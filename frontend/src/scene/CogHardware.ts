@@ -7,12 +7,39 @@ import { buildOpenElectronics } from "./OpenElectronics";
 import type { Wiring } from "./CableHarnessManager";
 import type { Drivetrain } from "./CoreXY";
 
+// The flange extends below the tray and the optical axis passes through a
+// window. Accumulate projected triangle area by elevation to find its seat.
+function trayUnderside(bracket: THREE.Group) {
+  const planes = new Map<number, { area: number; bounds: THREE.Box3 }>();
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  bracket.traverse(mesh => {
+    if (!(mesh instanceof THREE.Mesh)) return;
+    const { index, attributes: { position } } = mesh.geometry;
+    const vertex = (v: THREE.Vector3, i: number) =>
+      v.fromBufferAttribute(position, index ? index.getX(i) : i).applyMatrix4(mesh.matrixWorld);
+    for (let i = 0; i < (index?.count ?? position.count); i += 3) {
+      vertex(a, i);
+      vertex(b, i + 1);
+      vertex(c, i + 2);
+      if (Math.abs(a.y - b.y) > 1e-5 || Math.abs(a.y - c.y) > 1e-5) continue;
+      const area = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+      if (area <= 0) continue;
+      const key = Math.round(a.y * 1e4);
+      const plane = planes.get(key) ?? { area: 0, bounds: new THREE.Box3() };
+      plane.area += area;
+      plane.bounds.expandByPoint(a).expandByPoint(b).expandByPoint(c);
+      planes.set(key, plane);
+    }
+  });
+  return [...planes.values()].sort((a, b) => b.area - a.area)[0]?.bounds;
+}
+
 // All boxes are measured before parenting to the moving machine. Their
 // coordinates include the manifest anchor and instance transforms exactly once.
 export function fitCogHardware(
   gantry: GantryBuilder, parts: Map<string, THREE.Group[]>,
   frame: THREE.Group, boom: THREE.Group, carriage: THREE.Group,
-  optics: { sentry: THREE.Vector3; hand: THREE.Vector3; face: THREE.Vector3; guideY: number },
+  optics: { sentry: THREE.Vector3; hand: THREE.Vector3; face: THREE.Vector3; standoff: number; guideY: number },
   drivetrain?: Drivetrain, wiring?: Wiring,
 ) {
   const hw = new Hardware();
@@ -102,31 +129,43 @@ export function fitCogHardware(
   }
 
   batchAssembly(supports, new Set());
+  const racks = parts.get("open_electronics_mount");
+  const rack = wiring ? racks?.find(p => p.name === wiring.umbilical_flat.rack_instance) : racks?.[0];
+  if (wiring && !rack) throw new Error("Missing electronics mount");
+  if (rack) batchAssembly(buildOpenElectronics(rack, hw, wiring), new Set());
   if (wiring) {
-    const rack = frame.getObjectByName(wiring.umbilical_flat.rack_instance);
-    if (!(rack instanceof THREE.Group)) throw new Error("Missing electronics mount");
-    buildOpenElectronics(rack, hw, wiring);
-    const clip = parts.get("y_rail_harness_clip")?.[0];
+    const clip = parts.get("y_rail_harness_clip")?.find(p => p.name === wiring.umbilical_flat.clip_instance);
     if (clip) {
-      // Bridge the printed vertical face to the inboard face of the Y riser.
+      // The bridge projects 3 mm inboard. Two Ø12 spacers seat the clip.
       const gap = right - 10 - clip.position.x;
-      hw.block(clip, hw.alloy, [gap, 16, 30], [gap / 2, 0, 0]);
-      for (const dz of [-10, 10]) hw.screw(clip, [-4, 0, dz], "x", -1, 2.6);
+      const spacers = gap - 3;
+      hw.block(clip, hw.alloy, [3, 16, 34], [gap - 1.5, 0, 0]);
+      for (const dz of [-10, 10]) {
+        hw.round(clip, hw.steel, 6, spacers, [spacers / 2, 0, dz], "x");
+        hw.screw(clip, [-4, 0, dz], "x", -1, 2.6);
+      }
+      batchAssembly(clip, new Set());
     }
   }
 
   let carriageFit: CarriageFittings | undefined;
   const plate = bounds("z_carriage_plate");
   const solenoid = bounds("solenoid_mount");
-  const bracket = bounds("hand_cam_bracket");
+  const bracket = parts.get("hand_cam_bracket")?.[0];
   if (plate && solenoid && bracket) {
     const standard = group(carriage, "Fitted actuator");
     const handOffset = machinePoint(optics.hand);
-    if (Math.abs(bracket.min.y - optics.face.y) > 0.001) {
+    const tray = trayUnderside(bracket);
+    if (!tray || tray.distanceToPoint(optics.face) > 0.001) {
       throw new Error("Hand camera face does not coincide with the bracket");
     }
-    const tool = buildFittedToolhead(standard, hw, handOffset, gantry.mounts.handTargetHeight,
-      plate, solenoid, optics.face, optics.guideY);
+    if (!Number.isFinite(optics.standoff) || optics.standoff < 0 ||
+        optics.face.y - optics.standoff <= optics.hand.y ||
+        Math.hypot(optics.face.x - optics.hand.x, optics.face.z - optics.hand.z) > 0.001) {
+      throw new Error("Inconsistent hand camera standoff or optical axis");
+    }
+    const tool = buildFittedToolhead(standard, hw, handOffset, gantry.mounts.handTarget,
+      plate, solenoid, optics.face, optics.guideY, optics.standoff, new THREE.Box3().setFromObject(bracket));
     const pivots = new Set([tool.plunger, tool.spring, tool.pcb]);
     for (const obj of [standard, ...pivots]) batchAssembly(obj, pivots);
     carriageFit = { tool, handOffset, handTargetHeight: gantry.mounts.handTargetHeight, backZ: plate.min.z };

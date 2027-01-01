@@ -19,7 +19,6 @@ from virtual_loom.adapters.base import TouchAction
 from virtual_loom.app import _simulation_loop, create_app
 from virtual_loom.grbl_server import GrblMotionEngine, GrblTcpServer
 from virtual_loom.schemas import MachineConfig, SlotConfig, SlotPose, VirtualRackConfig
-from virtual_loom.stage_bus import StageBus
 from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
 
@@ -37,7 +36,7 @@ def _make_engine(time_scale: float = 10.0) -> tuple[WorldState, GrblMotionEngine
 
 @contextlib.asynccontextmanager
 async def _running_simulation(engine: GrblMotionEngine) -> AsyncIterator[None]:
-    task = asyncio.create_task(_simulation_loop(engine, engine.world, StageBus()))
+    task = asyncio.create_task(_simulation_loop(engine, engine.world))
     try:
         async with asyncio.timeout(5.0):
             yield

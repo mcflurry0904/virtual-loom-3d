@@ -65,7 +65,7 @@ async def test_simulation_survives_disconnects_and_callback_failure() -> None:
         raise RuntimeError("transient tick callback error")
 
     engine.on_tick = fail_once
-    loop = asyncio.create_task(_simulation_loop(engine, engine.world, bus))
+    loop = asyncio.create_task(_simulation_loop(engine, engine.world))
     try:
         async with asyncio.timeout(2):
             await received.wait()

@@ -18,7 +18,7 @@ Loom 硬件工作站的 3D 虚拟替身。它模拟一台 400x400 mm 的 CoreXY 
 | :--- | :--- | :--- |
 | 后端 HTTP / WS | `http://127.0.0.1:8770` | 对接 `loom-gateway` 的控制代理、直出双相机图像、前端 `/ws/stage` 总线、内置假手机页面 |
 | 虚拟 GRBL TCP | `127.0.0.1:8761` | 供 `pyserial` 通过 `socket://127.0.0.1:8761` 直连 |
-| 前端开发服务器 | `http://127.0.0.1:5173` | Vite + React + Three.js 3D 控制台（代理 `/api` 和 `/ws` 到 `8770`） |
+| 前端开发服务器 | `http://127.0.0.1:5173` | Vite + React + Three.js 纯只读 3D 展示舞台（代理 `/api` 和 `/ws` 到 `8770`） |
 
 ## 快速启动
 
@@ -53,7 +53,7 @@ npm run dev
 默认配置与 `matrix_8` 均装载两排共八台手机。`config/device_profiles.yaml` 定义四种机型的机身尺寸、四边框、分辨率和外观，`config/virtual_rack.yaml` 指定每个固定工位及其初始机型。
 
 - 用鼠标拖动旋转视角，滚轮缩放。在「部件特写」中选择「跟随机头」可以观察压头、弹簧和屏幕落点。还可单独查看哨兵镜头、底盘布线和开放电控。
-- 「俯视」查看底板孔位和八台手机，「等轴」恢复整机视角。右侧「槽位」可更换机型，底座保持原位，两只活动钳口按宽、长重新定位。更换后重新导出 `phones.yaml`，将有效屏幕四角同步给网关。
+- 「俯视」查看底板孔位和八台手机，「等轴」恢复整机视角。前端为纯只读 3D 展示舞台，无右侧控制栏或双相机预览弹窗；更换机型或导出 `phones.yaml` 可通过 `PATCH /api/slots/{slot_id}` 与 `GET /api/slots/export-phones-yaml` 完成。
 - [模型参数和精度边界](docs/UI_DESIGN.md#6-模型参数和精度边界)列出了配置尺寸、概念图估算值和可复查的测试项目。
 
 #### loom-cog v2.0.0 装配
@@ -78,6 +78,24 @@ racks:
       daemon_base_url: "http://127.0.0.1:8770"
       grbl_socket_url: "socket://127.0.0.1:8761"
 ```
+
+### 5. 挂接 Android 模拟器（可选）
+
+默认八个槽位均为内置手机。启动已配置的 Android AVD，例如在 Windows 上运行以下命令。
+
+```powershell
+& C:\Android\Sdk\emulator\emulator.exe -avd magic_cloth_api35 -grpc 8554 -grpc-use-token
+```
+
+打开舞台后，在另一终端把第一个槽位接到模拟器。
+
+```powershell
+Invoke-RestMethod -Method Patch -Uri http://127.0.0.1:8770/api/slots/phone_01 -ContentType application/json -Body '{"adapter_type":"android_emulator","adapter_target":"grpc://127.0.0.1:8554","adb_serial":"emulator-5554"}'
+```
+
+连接状态和目标地址可通过 `GET /api/slots` 查询，通过 `PATCH /api/slots/{slot_id}`（如 `{"adapter_type":"web_mock","mock_mode":"target_grid"}`）切回内置手机。后端自动发现本机令牌，未启动模拟器时会重试。运行时修改不写回 YAML。需要开机自动挂接时，把同样的字段加到对应槽位配置中。浏览器需保持舞台打开，双摄才能持续采集。
+
+要复测完整链路，先安装后端开发依赖并构建前端，关闭占用测试端口的服务与 AVD。在装有 Chrome、npx、Android SDK 及上述 AVD 的 Windows 主机上，从仓库根目录运行 `backend\.venv\Scripts\python.exe backend\scripts\smoke_android.py`。脚本通过 Playwright CLI 打开无头浏览器，使用临时只读 AVD 安装 `C:\repo\magic-cloth\workspace\builds\magic-cloth-x86_64.apk`，执行点滑并保存截图与测量结果到 `artifacts/android_bridge_preview/`。脚本退出时关闭测试进程。
 
 ## 文档索引
 

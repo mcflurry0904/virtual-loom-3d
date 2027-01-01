@@ -46,7 +46,6 @@ _COMMENT_PAREN_RE = re.compile(r"\([^)]*\)")
 _TOKEN_RE = re.compile(r"([A-Za-z])([+-]?\d+(?:\.\d+)?)")
 
 TickCallback = Callable[[], Awaitable[None]]
-LogCallback = Callable[[GCodeLogEntry], Awaitable[None]]
 
 
 class _MotionAbortedError(Exception):
@@ -105,12 +104,10 @@ class GrblMotionEngine:
         world: WorldState,
         touch_router: TouchRouter,
         on_tick: TickCallback | None = None,
-        on_log: LogCallback | None = None,
     ) -> None:
         self.world = world
         self.touch_router = touch_router
         self.on_tick = on_tick
-        self.on_log = on_log
 
         self._segment: _Segment | None = None
         self._z_timer: _ZTransition | None = None
@@ -427,8 +424,6 @@ class GrblMotionEngine:
             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
         self.world.gcode_logs.append(entry)
-        if self.on_log is not None:
-            await self.on_log(entry)
 
 
 class GrblTcpServer:

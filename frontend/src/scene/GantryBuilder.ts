@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import type { CameraConfig, WorkArea } from "../types/protocol";
-import type { CableHarnessManager } from "./CableHarnessManager";
 import { buildCoreXY, type DriveMounts } from "./CoreXY";
 import { buildFrame, cameraMounts, type CameraMounts } from "./Frame";
 import { batchAssembly, disposeAssembly, group, Hardware } from "./Hardware";
@@ -61,7 +60,7 @@ export class GantryBuilder {
   public readonly sentry = group(this.root, "Sentry assembly");
   public readonly yBeam = group(this.root, "Y beam");
   public readonly xCarriage = group(this.yBeam, "X carriage");
-  public harness?: CableHarnessManager;
+  public syncWiring?: (x: number, y: number) => void;
   private tool?: CarriageFittings["tool"];
   private drive?: ReturnType<typeof buildCoreXY>;
   private readonly trails = group(this.root, "Motion trails");
@@ -99,7 +98,7 @@ export class GantryBuilder {
     this.yBeam.position.z = y;
     this.xCarriage.position.x = x;
     this.drive?.update(x, y);
-    this.harness?.update(x, y);
+    this.syncWiring?.(x, y);
     if (!this.tool) return;
     const { plunger, spring, springRestLength, tipMaterial } = this.tool;
     plunger.position.y = down ? screenHeight - TIP_REST_HEIGHT : 0;
@@ -125,5 +124,6 @@ export class GantryBuilder {
 
   public dispose(): void {
     disposeAssembly(this.root);
+    this.syncWiring = this.tool = this.drive = undefined;
   }
 }

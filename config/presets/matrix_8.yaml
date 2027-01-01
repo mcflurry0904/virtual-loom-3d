@@ -20,16 +20,13 @@ cameras:
     fov_deg: 60.0
     position_mm: [200.0, 200.0, 460.0]
     look_at_mm: [200.0, 200.0, 0.0]
-    glare_enabled: false
-    noise_level: 0.0
   hand:
     role: "eye_in_hand"
     resolution: [960, 540]
     fps: 15
-    fov_deg: 60.0
+    fov_deg: 105.0
     offset_from_head_mm: [0.0, 45.20386416120654, 78.0]
-    glare_enabled: false
-    noise_level: 0.0
+    look_at_offset_mm: [0.0, 58.0, 13.0]
 
 slots:
   - slot_id: phone_01

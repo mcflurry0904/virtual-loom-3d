@@ -169,10 +169,9 @@ function glassSheen() {
       void main() {
         vec3 view = normalize(vView);
         float d = vUV.y - vUV.x * 1.35 + view.x * 0.25;
-        float strip = smoothstep(-0.18, -0.15, d) - smoothstep(0.09, 0.12, d);
+        float strip = smoothstep(-0.14, -0.10, d) - smoothstep(0.06, 0.10, d);
         float grazing = 1.0 - max(0.0, view.y);
-        vec3 tint = mix(vec3(0.38, 0.62, 0.86), vec3(1.0), strip);
-        gl_FragColor = vec4(tint, 0.055 + 0.12 * grazing);
+        gl_FragColor = vec4(vec3(1.0), strip * (0.015 + 0.025 * grazing));
         #include <colorspace_fragment>
       }
     `,
@@ -193,6 +192,9 @@ export class PhoneSlotMesh {
   private scrollY = 0;
   private activePointer: [number, number] | null = null;
   private strokes: [number, number][][] = [];
+  private screenGeneration = 0;
+  private decoding = false;
+  private pendingFrame?: Uint8Array<ArrayBuffer>;
 
   constructor(slot: SlotState) {
     this.slot = slot;
@@ -201,7 +203,8 @@ export class PhoneSlotMesh {
     if (!ctx) throw new Error("Failed to acquire 2D canvas context");
     this.ctx = ctx;
     this.texture.colorSpace = THREE.SRGBColorSpace;
-    this.texture.anisotropy = 4;
+    this.texture.flipY = true; // Canvas row 0 is at the top of the display (UV v=1).
+    this.texture.anisotropy = 8;
 
     const { body, screen } = buildPhone(slot);
     this.bodyMesh = new THREE.Mesh(body, new THREE.MeshStandardMaterial({
@@ -209,9 +212,10 @@ export class PhoneSlotMesh {
     }));
     this.bodyMesh.castShadow = this.bodyMesh.receiveShadow = true;
     this.screenMesh = new THREE.Mesh(screen, new THREE.MeshBasicMaterial({
-      map: this.texture, toneMapped: false,
+      map: this.texture, toneMapped: true,
     }));
     this.sheenMesh = new THREE.Mesh(screen, glassSheen());
+    this.sheenMesh.position.y = 0.03;
     this.sheenMesh.layers.set(1);
     this.screenMesh.name = "Active display";
     this.bodyMesh.name = "Phone housing";
@@ -221,10 +225,14 @@ export class PhoneSlotMesh {
     this.redrawScreen();
   }
 
+  private isExternalScreen(adapterType = this.slot.adapter_type): boolean {
+    return adapterType === "android_emulator" || adapterType === "magic_cloth";
+  }
+
   private sizeCanvas(): void {
     const [width, height] = this.slot.screen_resolution;
-    this.canvas.width = 420;
-    this.canvas.height = Math.round(420 * height / width);
+    this.canvas.width = this.isExternalScreen() ? 540 : 420;
+    this.canvas.height = Math.round(this.canvas.width * height / width);
   }
 
   public syncSlot(slot: SlotState): void {
@@ -240,14 +248,22 @@ export class PhoneSlotMesh {
       this.bodyMesh.geometry = body;
       this.screenMesh.geometry = this.sheenMesh.geometry = screen;
     }
-    if (changed || prev.screen_resolution.some((v, i) => v !== slot.screen_resolution[i])) {
+    const external = this.isExternalScreen(slot.adapter_type);
+    const cloth = slot.adapter_type === "magic_cloth";
+    const sourceChanged = prev.adapter_type !== slot.adapter_type || (external && (
+      prev.adapter_target !== slot.adapter_target || prev.adb_serial !== slot.adb_serial ||
+      prev.slot_index !== slot.slot_index || (cloth ? (!slot.adapter_connected && prev.adapter_connected) : prev.adapter_connected !== slot.adapter_connected)
+    ));
+    const sizeChanged = prev.screen_resolution.some((v, i) => v !== slot.screen_resolution[i]);
+    if (sourceChanged || (!external && (changed || sizeChanged))) {
+      this.invalidateFrames();
       this.activePointer = null;
       this.strokes = [];
       this.tapCount = this.scrollY = 0;
       this.texture.dispose(); // Resolutions may change the GPU texture dimensions.
       this.sizeCanvas();
       this.redrawScreen();
-    } else if (prev.mock_mode !== slot.mock_mode) this.redrawScreen();
+    } else if (!external && prev.mock_mode !== slot.mock_mode) this.redrawScreen();
     const [x, z] = slot.pose.center_mm;
     this.group.position.set(x, (slot.station_mm ? 4.5 : 0) + slot.physical_size_mm[2] / 2, z);
     this.group.rotation.y = -THREE.MathUtils.degToRad(slot.pose.yaw_deg);
@@ -257,7 +273,45 @@ export class PhoneSlotMesh {
     return this.group.position.y + this.slot.physical_size_mm[2] / 2;
   }
 
+  private invalidateFrames(): void {
+    this.screenGeneration++;
+    this.pendingFrame = undefined;
+  }
+
+  // Serialize decodes, retaining only the latest waiting frame if the GPU is busy.
+  public async applyScreenFrame(jpeg: Uint8Array<ArrayBuffer>): Promise<void> {
+    if (!this.isExternalScreen() || !this.slot.adapter_connected) return;
+    this.pendingFrame = jpeg;
+    if (this.decoding) return;
+    this.decoding = true;
+    while (this.pendingFrame) {
+      const generation = this.screenGeneration;
+      const blob = new Blob([this.pendingFrame], { type: "image/jpeg" });
+      this.pendingFrame = undefined;
+      let bitmap: ImageBitmap | undefined;
+      try {
+        bitmap = await createImageBitmap(blob);
+        if (generation !== this.screenGeneration) continue;
+        // Keep the decoded pixels intact. The calibrated screen UVs cover the
+        // full Android display, just like the normalized touch coordinates.
+        if (this.canvas.width !== bitmap.width || this.canvas.height !== bitmap.height) {
+          this.texture.dispose();
+          this.canvas.width = bitmap.width;
+          this.canvas.height = bitmap.height;
+        }
+        this.ctx.drawImage(bitmap, 0, 0);
+        this.texture.needsUpdate = true;
+      } catch (error) {
+        console.warn("Skipping invalid Android screen frame", error);
+      } finally {
+        bitmap?.close();
+      }
+    }
+    this.decoding = false;
+  }
+
   public applyTouch(action: "down" | "move" | "up", u: number, v: number): void {
+    if (this.isExternalScreen()) return;
     if (action === "down") {
       this.activePointer = [u, v];
       this.strokes.push([[u, v]]);
@@ -292,8 +346,17 @@ export class PhoneSlotMesh {
     ctx.lineWidth = 2;
     ctx.fillStyle = "#FFFFFF";
     ctx.fillRect(0, 0, cw, ch);
+    if (this.isExternalScreen()) {
+      ctx.fillStyle = "#61728B";
+      ctx.font = "24px sans-serif";
+      ctx.textAlign = "center";
+      const label = this.slot.adapter_type === "magic_cloth" ? "等待 Magic Cloth 画面接入…" : "等待 Android 画面接入…";
+      ctx.fillText(label, cw / 2, ch / 2, cw - 48);
+      this.texture.needsUpdate = true;
+      return;
+    }
     if (this.slot.mock_mode === "target_grid") {
-      ctx.strokeStyle = "#DCE4EC";
+      ctx.strokeStyle = "#CBD5E1";
       ctx.beginPath();
       for (let i = 1; i < 3; i++) {
         const x = (cw * i) / 3;
@@ -309,7 +372,7 @@ export class PhoneSlotMesh {
 
       ctx.save();
       ctx.translate(cw / 2, ch / 2);
-      ctx.strokeStyle = "#8FA6BB";
+      ctx.strokeStyle = "#6E859E";
       ctx.beginPath();
       ctx.arc(0, 0, 40, 0, Math.PI * 2);
       ctx.moveTo(-51, 0);
@@ -322,13 +385,13 @@ export class PhoneSlotMesh {
       const offset = this.scrollY * sy;
       for (let i = 0; i < 7; i++) {
         const y0 = 76 + i * 140 - (offset % 140);
-        ctx.fillStyle = "#F7F9FC";
-        ctx.strokeStyle = "#DCE4EC";
+        ctx.fillStyle = "#F1F5F9";
+        ctx.strokeStyle = "#94A3B8";
         ctx.beginPath();
         ctx.roundRect(24, y0, cw - 48, 120, 14);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = "#334155";
+        ctx.fillStyle = "#1E293B";
         ctx.font = "bold 16px sans-serif";
         ctx.fillText(`Feed Card #${i + 1 + Math.floor(offset / 140)}`, 42, y0 + 36);
       }
@@ -372,6 +435,7 @@ export class PhoneSlotMesh {
   }
 
   public dispose(): void {
+    this.invalidateFrames();
     this.disposeGeometry();
     this.texture.dispose();
     this.bodyMesh.material.dispose();

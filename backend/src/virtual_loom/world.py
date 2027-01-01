@@ -30,9 +30,11 @@ from virtual_loom.schemas import (
 )
 
 
-def _slot_from_config(cfg: SlotConfig) -> SlotState:
+def _slot_from_config(cfg: SlotConfig, slot_index: int) -> SlotState:
     return SlotState(
         **cfg.model_dump(exclude={"initial_battery_pct", "charging", "adapter_target"}),
+        slot_index=slot_index,
+        adapter_connected=cfg.adapter_type == "web_mock",
         adapter_target=cfg.adapter_target or f"internal://mock-phone/{cfg.slot_id}",
         calibration_points=build_calibration_points(
             cfg.pose, cfg.physical_size_mm, cfg.screen_resolution, cfg.bezel_mm
@@ -75,8 +77,8 @@ class WorldState:
         self.active_slot: str | None = None
         self.touch_uv: tuple[int, int] | None = None
 
-        for slot_cfg in rack_config.slots:
-            self.slots[slot_cfg.slot_id] = _slot_from_config(slot_cfg)
+        for index, slot_cfg in enumerate(rack_config.slots):
+            self.slots[slot_cfg.slot_id] = _slot_from_config(slot_cfg, index)
             self.power_slots[slot_cfg.slot_id] = PowerSlotState(
                 slot_id=slot_cfg.slot_id,
                 charging=slot_cfg.charging,
@@ -95,12 +97,30 @@ class WorldState:
             raise ValueError(f"Slot '{req.slot_id}' already exists")
         return self.upsert_slot(req.slot_id, req)
 
+    def _slot_index(self, slot_id: str) -> int:
+        # Keep configured channels reserved even while a station is empty.
+        if slot_id in self.slots:
+            return self.slots[slot_id].slot_index
+        for index, cfg in enumerate(self.rack_config.slots):
+            if cfg.slot_id == slot_id:
+                return index
+        used = {slot.slot_index for slot in self.slots.values()}
+        for index in range(len(self.rack_config.slots), 256):
+            if index not in used:
+                return index
+        raise ValueError("No free screen channels in the 8-bit slot index space")
+
     def upsert_slot(self, slot_id: str, req: SlotUpsertRequest) -> SlotState:
+        # Adapter-only PUTs must not reset the current device profile or calibration.
+        if slot_id in self.slots and req.model_fields_set <= {
+            "adapter_type", "adapter_target", "adb_serial", "mock_mode"
+        }:
+            patch = SlotPatchRequest.model_validate(req.model_dump(exclude_unset=True))
+            return self.patch_slot(slot_id, patch)
         station = self.stations.get(slot_id, req.station_mm)
         data = req.model_dump(exclude_none=True)
         data["slot_id"] = slot_id
         data["station_mm"] = station
-        data["adapter_target"] = req.adapter_target or f"internal://mock-phone/{slot_id}"
         if req.profile_id is not None:
             if station is None:
                 raise ValueError("A profiled phone requires station_mm")
@@ -113,7 +133,7 @@ class WorldState:
             data["pose"] = station_to_pose(station, req.physical_size_mm)
         elif req.pose is None:
             raise ValueError("Either pose or calibration_points must be provided")
-        slot = _slot_from_config(SlotConfig.model_validate(data))
+        slot = _slot_from_config(SlotConfig.model_validate(data), self._slot_index(slot_id))
         slot.mock_mode = req.mock_mode
         slot.pose_drifted = bool(req.pose_drifted)
         if req.calibration_points is not None and not req.profile_id:
@@ -130,6 +150,13 @@ class WorldState:
     def patch_slot(self, slot_id: str, req: SlotPatchRequest) -> SlotState:
         slot = self.slots[slot_id]
         data = req.model_dump(exclude_none=True)
+        adapter_type = req.adapter_type or slot.adapter_type
+        switching = adapter_type != slot.adapter_type
+        if switching or "adapter_target" in req.model_fields_set:
+            default_target = f"internal://mock-phone/{slot_id}" if adapter_type == "web_mock" else ""
+            data["adapter_target"] = req.adapter_target or default_target
+        if switching or "adb_serial" in req.model_fields_set:
+            data["adb_serial"] = req.adb_serial
         if req.profile_id is not None:
             if slot.station_mm is None:
                 raise ValueError("A profiled phone requires station_mm")
@@ -150,6 +177,13 @@ class WorldState:
         if "pose" in data or req.calibration_points is not None:
             data.setdefault("pose_drifted", False)
         updated = SlotState.model_validate({**slot.model_dump(), **data})
+        if (
+            switching
+            or updated.adapter_target != slot.adapter_target
+            or updated.adb_serial != slot.adb_serial
+        ):
+            updated.adapter_connected = updated.adapter_type == "web_mock"
+            updated.adapter_error = None
         if any(key in data for key in ("pose", "physical_size_mm", "screen_resolution")):
             cal = build_calibration_points(
                 updated.pose, updated.physical_size_mm, updated.screen_resolution, updated.bezel_mm
@@ -229,16 +263,6 @@ class WorldState:
             },
             "gantry": self.gantry.model_dump(),
             "grbl_connected": self.grbl_connected,
-            "device_profiles": {
-                key: p.model_name for key, p in self.rack_config.device_profiles.items()
-            },
-            "stations": {
-                cfg.slot_id: cfg.profile_id
-                for cfg in self.rack_config.slots
-                if cfg.station_mm and cfg.profile_id
-            },
             "slots": [s.model_dump() for s in self.slots.values()],
             "cameras": {cid: cam.model_dump() for cid, cam in self.cameras.items()},
-            "power": self.get_power_summary().model_dump(),
-            "faults": self.faults.model_dump(),
         }

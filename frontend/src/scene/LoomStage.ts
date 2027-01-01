@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { cameraMounts, frameDimensions, type CameraMounts } from "./Frame";
 import { Studio } from "./Studio";
+import { stageSocket } from "../services/stageSocket";
 import type { GantryState, SlotState, WorldInitMessage } from "../types/protocol";
 import { CogOverlayManager } from "./CogOverlayManager";
 import { GantryBuilder } from "./GantryBuilder";
@@ -49,6 +50,8 @@ export class LoomStage {
   private assembly?: Assembly;
   private loadTimer: number;
   private readonly slotMeshes = new Map<string, PhoneSlotMesh>();
+  private readonly screenChannels = new Map<number, PhoneSlotMesh>();
+  private readonly unsubscribeScreens: () => void;
 
   private cameraRig: CameraRigHook | null = null;
   private rafId = 0;
@@ -77,6 +80,9 @@ export class LoomStage {
     this.studio = new Studio(this.renderer, this.scene);
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
+    this.unsubscribeScreens = stageSocket.onScreenFrame((channel, jpeg) => {
+      this.screenChannels.get(channel)?.applyScreenFrame(jpeg);
+    });
     this.loadTimer = window.setTimeout(() => this.fail("等待机架状态超时，请检查舞台连接。"), LOAD_TIMEOUT_MS);
   }
 
@@ -151,6 +157,7 @@ export class LoomStage {
     builder.dispose();
     for (const mesh of this.slotMeshes.values()) mesh.dispose();
     this.slotMeshes.clear();
+    this.screenChannels.clear();
   }
 
   public syncSlots(slots: SlotState[]): void {
@@ -164,14 +171,18 @@ export class LoomStage {
         this.slotMeshes.delete(id);
       }
     }
+    this.screenChannels.clear();
     for (const slot of slots) {
-      const existing = this.slotMeshes.get(slot.slot_id);
-      if (existing) {
-        existing.syncSlot(slot);
+      let mesh = this.slotMeshes.get(slot.slot_id);
+      if (mesh) {
+        mesh.syncSlot(slot);
       } else {
-        const mesh = new PhoneSlotMesh(slot);
+        mesh = new PhoneSlotMesh(slot);
         this.slotMeshes.set(slot.slot_id, mesh);
         this.scene.add(mesh.group);
+      }
+      if ((slot.adapter_type === "android_emulator" || slot.adapter_type === "magic_cloth") && slot.adapter_connected) {
+        this.screenChannels.set(slot.slot_index, mesh);
       }
     }
     this.assembly.cog.sync();
@@ -230,13 +241,16 @@ export class LoomStage {
     this.camera.zoom = 1;
     if (view === "tool") {
       target.set(x_mm, 104, y_mm + 8);
-      direction.set(1, 0.18, 0.74);
+      // A shallow sightline through the tray gap separates the four M3 posts.
+      direction.set(1, 0.045, 0.61);
       this.viewWidth = 190;
-      this.viewHeight = 225;
+      this.viewHeight = 208;
     } else if (view === "controller") {
-      target.set(right - 100, -75, front - 84);
-      direction.set(-0.78, 0.35, 1);
-      this.viewWidth = 280;
+      const rack = builder.root.getObjectByName("Open electronics")?.parent;
+      if (rack) new THREE.Box3().setFromObject(rack).getCenter(target);
+      else target.set(right - 100, -75, front - 84);
+      direction.set(0.2, 0.39, 1);
+      this.viewWidth = 300;
       this.viewHeight = 185;
     } else if (view === "wiring") {
       target.set(cx + 15, -50, cz + 10);
@@ -301,6 +315,7 @@ export class LoomStage {
   };
 
   public dispose(): void {
+    this.unsubscribeScreens();
     this.releaseAssembly();
     this.resizeObserver.disconnect();
     const dom = this.renderer.domElement;

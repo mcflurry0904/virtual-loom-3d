@@ -19,7 +19,6 @@ from virtual_loom.schemas import (
     SlotPose,
     VirtualRackConfig,
 )
-from virtual_loom.world import WorldState
 
 
 def _make_client() -> TestClient:
@@ -45,15 +44,38 @@ def _make_client() -> TestClient:
     return TestClient(app)
 
 
-def test_init_stations_require_both_mount_and_profile() -> None:
-    pose = SlotPose(center_mm=(0, 0))
-    rack = VirtualRackConfig(slots=[
-        SlotConfig(slot_id="mounted", pose=pose, station_mm=(0, 0), profile_id="a"),
-        SlotConfig(slot_id="empty", pose=pose, station_mm=(1, 2)),
-        SlotConfig(slot_id="loose", pose=pose, profile_id="b"),
-    ])
-    init = WorldState(rack, MachineConfig()).build_world_init_payload()
-    assert init["stations"] == {"mounted": "a"}
+def test_pure_stage_ws_omits_removed_ui_events_and_controls() -> None:
+    with (
+        _make_client() as client,
+        client.websocket_connect("/ws/stage") as ws,
+    ):
+        init = ws.receive_json()
+        assert init["type"] == "world_init"
+        for key in ("machine", "gantry", "grbl_connected", "slots", "cameras", "capture_active"):
+            assert key in init
+        for removed in ("device_profiles", "stations", "power", "faults"):
+            assert removed not in init
+
+        world = client.app.state.world
+        world.gantry.z_down = True
+        world.gantry.status = "Run"
+        ws.send_json({"type": "emergency_stop"})
+
+        # REST mutations and GRBL execution must no longer broadcast removed UI events.
+        assert client.patch("/api/power/phone_01", json={"charging": True}).status_code == 200
+        assert (
+            client.post(
+                "/api/faults",
+                json={"grbl_timeout_next": False, "grbl_alarm_after_lines": None, "touch_drop_rate": 0.1},
+            ).status_code
+            == 200
+        )
+        ws.send_json({"type": "mock_mode_change", "slot_id": "phone_01", "mode": "feed_scroll"})
+        next_msg = ws.receive_json()
+        assert next_msg["type"] == "slots_updated"
+        assert next_msg["slots"][0]["mock_mode"] == "feed_scroll"
+        assert world.gantry.z_down is True
+        assert world.gantry.status == "Run"
 
 
 def test_mock_phone_escapes_slot_id_in_html_and_script() -> None:
@@ -199,9 +221,17 @@ def test_power_faults_cameras_and_mock_phone() -> None:
         cams = {c["cam_id"]: c for c in r_cam.json()["cameras"]}
         assert cams["sentry"]["snapshot_url"].endswith("/api/cameras/sentry/snapshot.jpg")
 
-        r_cfg = client.patch("/api/cameras/sentry/config", json={"glare_enabled": True, "noise_level": 0.15})
+        r_cfg = client.patch(
+            "/api/cameras/sentry/config",
+            json={"resolution": [1920, 1080], "fps": 5, "fov_deg": 50.0},
+        )
         assert r_cfg.status_code == 200
-        assert r_cfg.json()["config"]["glare_enabled"] is True
+        cfg = r_cfg.json()["config"]
+        assert cfg["resolution"] == [1920, 1080]
+        assert cfg["fps"] == 5
+        assert cfg["fov_deg"] == 50.0
+        assert "glare_enabled" not in cfg
+        assert "noise_level" not in cfg
 
         r_mock = client.get("/mock-phone/phone_01")
         assert r_mock.status_code == 200

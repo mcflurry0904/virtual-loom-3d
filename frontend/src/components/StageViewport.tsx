@@ -4,10 +4,9 @@ import { LoomStage, type SceneStatus, type StageView } from "../scene/LoomStage"
 
 interface StageViewportProps {
   stageRef: React.MutableRefObject<LoomStage | null>;
-  children?: React.ReactNode;
 }
 
-export function StageViewport({ stageRef, children }: StageViewportProps) {
+export function StageViewport({ stageRef }: StageViewportProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<SceneStatus>({ phase: "loading" });
   const visible = status.phase === "ready" || status.phase === "degraded";
@@ -42,7 +41,6 @@ export function StageViewport({ stageRef, children }: StageViewportProps) {
         <div className="stage-notice" role="status">未找到 Cog 模型，当前显示基础机架。</div>
       )}
       {visible && <StageToolbar stageRef={stageRef} />}
-      {visible && children}
     </div>
   );
 }

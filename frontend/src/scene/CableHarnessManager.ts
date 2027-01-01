@@ -119,17 +119,24 @@ function sections(spec: FlatCable): Section[] {
     const add = (center: THREE.Vector3, tangent: THREE.Vector3) => result.push({ center, tangent, width, k });
     const fold = spec.folds.find(f => f.tangent_indices[0] === i);
     if (fold) {
-      const end = points[fold.tangent_indices[1]];
+      const endIndex = fold.tangent_indices[1];
+      const end = points[endIndex], endK = spec.motion_xy_coefficients[endIndex];
       const center = p.clone().lerp(end, 0.5);
       const up = p.clone().sub(center).normalize();
       const out = vec(fold.outward);
+      // The two tangencies must translate together to keep a rigid semicircle.
+      if (k[0] !== endK[0] || k[1] !== endK[1] ||
+          Math.abs(p.distanceTo(center) - fold.radius_mm) > 1e-4 ||
+          Math.abs(out.lengthSq() - 1) > 1e-6 || Math.abs(up.dot(out)) > 1e-6) {
+        throw new Error(`Invalid fold at ${spec.id} points ${i}–${endIndex}`);
+      }
       for (let j = 0; j <= 40; j++) {
         const a = j * Math.PI / 40;
         const radial = up.clone().multiplyScalar(Math.cos(a)).addScaledVector(out, Math.sin(a));
         add(center.clone().addScaledVector(radial, fold.radius_mm),
           out.clone().multiplyScalar(Math.cos(a)).addScaledVector(up, -Math.sin(a)));
       }
-      i = fold.tangent_indices[1];
+      i = endIndex;
       continue;
     }
     const incoming = p.clone().sub(points[i - 1] ?? p).normalize();
@@ -170,11 +177,10 @@ class Ribbon {
   private y = NaN;
 
   constructor(parent: THREE.Group, spec: FlatCable) {
-    // The export reserves a 12 × 4 routing envelope. The V1 jacket is
-    // 11 × 3.5 mm, leaving clearance in both printed 12.5 × 4.5 slots.
-    const w = Math.min(11, spec.section_mm[0]) / 2;
-    const h = Math.min(3.5, spec.section_mm[1]) / 2;
-    const b = spec.strip_mm;
+    // section_mm describes the entire jacket. The internal spring strip
+    // changes neither its outer dimensions nor its corner bevel.
+    const w = spec.section_mm[0] / 2, h = spec.section_mm[1] / 2;
+    const b = Math.min(0.25, w / 2, h / 2);
     const corners = [
       [-w + b, -h], [w - b, -h], [w, -h + b], [w, h - b],
       [w - b, h], [-w + b, h], [-w, h - b], [-w, -h + b],
@@ -247,7 +253,9 @@ class ChargingCable {
   sync(phone?: PhoneSlotMesh) {
     this.root.visible = !!phone;
     if (!phone) return;
-    const port = phone.group.localToWorld(new THREE.Vector3(0, 0, phone.slot.physical_size_mm[1] / 2));
+    const port = this.root.worldToLocal(
+      phone.group.localToWorld(new THREE.Vector3(0, 0, phone.slot.physical_size_mm[1] / 2)),
+    );
     const yaw = phone.group.rotation.y;
     if (port.equals(this.last) && yaw === this.yaw) return;
     this.last.copy(port);
@@ -256,7 +264,7 @@ class ChargingCable {
     this.plug.rotation.y = yaw;
     const { points_mm, port_index, through_deck_index: hole, slot_center_mm, aperture_mm, section_mm } = this.cable;
     const points = points_mm.map(vec);
-    const d = Math.min(2.8, section_mm[0]);
+    const d = section_mm[0];
     const offset = points[port_index + 1].sub(points[port_index]).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
     points[port_index] = port;
     points[port_index + 1] = port.clone().add(offset);
@@ -278,7 +286,7 @@ export class CableHarnessManager {
   constructor(parent: THREE.Group, private wiring: Wiring) {
     const hw = new Hardware();
     hw.rubber.color.setHex(0x323840);
-    hw.rubber.roughness = 0.54;
+    hw.rubber.roughness = 0.83;
     const root = group(parent, "V1 harness");
     this.ribbon = new Ribbon(root, wiring.umbilical_flat);
     for (const cable of wiring.charging_cables) {
@@ -294,11 +302,16 @@ export class CableHarnessManager {
     hw.block(fittings, hw.black, [3, 6, 9], [x - 1, y, z]);
     const flat = wiring.umbilical_flat;
     const [lx, ly, lz] = flat.points_mm[flat.anchors.open_electronics_mount];
-    // The two rows of tie slots flank the jacket on the rack nose.
-    for (const dx of [-13, -4.5]) {
-      hw.block(fittings, hw.graphite, [2.8, 0.8, 23], [lx + dx, ly + 2.15, lz], 0.25);
+    // The 6 mm nose has two pairs of slots at Z ±12. Move the outer
+    // strap 2 mm inboard within its slot to clear the R3 entry bend.
+    const top = ly + flat.section_mm[1] / 2, bottom = ly - flat.section_mm[1] / 2 - 6;
+    for (const dx of [-14, -4]) {
+      for (const y of [top + 0.4, bottom - 0.4]) {
+        hw.block(fittings, hw.graphite, [2, 0.8, 24.8], [lx + dx, y, lz], 0.2);
+      }
       for (const side of [-1, 1]) {
-        hw.block(fittings, hw.graphite, [2.8, 10, 1], [lx + dx, ly - 2.5, lz + side * 11], 0.2);
+        hw.block(fittings, hw.graphite, [2, top - bottom, 0.8],
+          [lx + dx, (top + bottom) / 2, lz + side * 12], 0.2);
       }
     }
     batchAssembly(fittings, new Set());

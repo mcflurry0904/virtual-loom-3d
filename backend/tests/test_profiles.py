@@ -65,7 +65,8 @@ def test_swap_keeps_station_and_exports_display(world: WorldState) -> None:
                      start_grbl_server=False, start_sim_loop=False)
     with TestClient(app) as client, client.websocket_connect("/ws/stage") as ws:
         init = ws.receive_json()
-        assert len(init["device_profiles"]) == 4
+        assert len(world.rack_config.device_profiles) == 4
+        assert "device_profiles" not in init
         url = "/api/slots/phone_01"
         for key, profile in world.rack_config.device_profiles.items():
             resp = client.patch(url, json={"profile_id": key})

@@ -32,7 +32,12 @@ def _export(directory: Path) -> Path:
         "wiring": {"reference_xy_mm": [200, 200], "umbilical_flat": {
             "clip_instance": "y_rail_harness_clip_1", "motion_xy_coefficients": [[0.5, 1]],
         }},
-        "optics": {"hand_cam_mount_face_carriage_mm": [0, -44.4, 45.203864]},
+        "optics": {
+            "hand_carriage_mm": [0, -68, 45.203864],
+            "hand_cam_mount_face_carriage_mm": [0, -40.4, 45.203864],
+            "hand_cam_standoff_mm": 4,
+            "sentry_frame_mm": [200, 460, 200],
+        },
         "parts": [{"glb_path": "deck.glb"}],
     }
     (directory / "manifest.json").write_text(json.dumps(data), encoding="utf-8")

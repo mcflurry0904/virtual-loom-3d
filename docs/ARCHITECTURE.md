@@ -30,7 +30,7 @@
 │  [浏览器 3D 舞台: frontend/]                              │
 │  • Three.js 场景引擎 (原生 TS 类，浅灰白棚，60Hz 渲染)     │
 │  • 双虚拟相机离屏抓帧 (WebGLRenderTarget -> JPEG 回传)     │
-│  • React 白底工程风调试面板 (槽位 / 日志 / 电源 / 故障)    │
+│  • React 白底工程风只读顶栏与全屏视口                    │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -46,10 +46,13 @@
    - `G0`、`G1`、`G4` 和电磁铁按 `time.perf_counter()` 实测时间差乘以 `time_scale` 推进。连续移动可抵消上一段的计时过冲和下一行的派发耗时。两者合计超过 15 ms 或下一段实际计划用时的一半时，新段从当前时刻重新计时。加速仿真为短段保留 2 ms 的定时器误差容限。独立停留从指令开始计时。
    - 主循环在下一帧、运动段结束或电磁铁到位时唤醒。Windows 使用单个较高优先级的专用线程等待可中断事件，仿真期间申请 1 ms 计时分辨率，退出时回收线程并释放申请。所有仿真状态仍由事件循环更新。
    - `TouchRouter` 在各次唤醒时更新命中坐标。同一次接触中，距上次 `down` 或 `move` 不足 5 ms 时跳过中间 `move`。`down` 和 `up` 立即发送，`up` 使用最后一次有效命中的坐标。
-   - `state_tick` 按 `tick_hz` 广播，错过的帧跳过。电量和温度按实际经过时间约每秒更新一次，广播 `power_tick`。
+   - `state_tick` 按 `tick_hz` 广播，错过的帧跳过。电量和温度按实际经过时间约每秒更新一次，供 `GET /api/power` 读取。
 3. **无阻塞相机缓存（`camera_hub.py`）**：
    - 收到前端通过 `/ws/stage` 发来的二进制 JPEG 帧后，更新内存里的 `latest_frame` 和 `asyncio.Condition`。
    - `/api/cameras/{cam_id}/snapshot.jpg` 直接读最新缓存；`stream.mjpg` 等待新帧通知并按客户端消费速度推送，慢客户端自动丢中间帧，不反压主循环。
+4. **Android 模拟器（按槽位启用）**：
+   - 每个连接使用独立的触控发送任务和屏幕采集任务。后台以 `grpc.aio` 维护连接，JPEG 编码交给工作线程。触控按序发送，截图只保留最新变化。连接中断时清空积压的动作并重连。
+   - 槽位的配置写入、适配器替换和连接状态通知串行处理。运行时状态通过 `slots_updated` 广播，屏幕图像经 `frame_kind=2` 直接更新场景。
 
 ## 3. 前端分层设计
 
@@ -63,11 +66,9 @@
   - `CableHarnessManager.ts` 按 `wiring` 的参考位姿、切点和运动系数生成折返扁线。滑动时只改预分配的顶点坐标。电机和哨兵线固定，手机换型时按实际底口调整充电线。所有线束都在双相机可见的第 0 层。
   - `OpenElectronics.ts` 以挂架为父节点布置上下两层电控模组。`CoreXY.ts` 从 `drivetrain` 读取轴心、导轨长度和带平面，校验打印角座位置及轮组规格。
   - `VirtualCameraRig.ts`：管理 `sentry` 和 `hand` 两台离屏渲染相机，按配置 FPS 渲染到离屏目标、压缩为 JPEG 并经 WebSocket 发回后端。
-- **`src/components/`（极简白底 React 面板）**：
-  - `TopBar.tsx`：高度 44px，显示连接态、龙门坐标（节流展示）、相机预览开关。
-  - `StageViewport.tsx`：只负责挂载一个 `<div ref>` 容器，把 `LoomStage` 实例化进去，并提供角落的视角切换按钮。
-  - `RightSidebar.tsx`：340px 宽，4 个 Tab（槽位管理、实时日志、电源散热、故障注入）。
-  - `CameraPreviewDock.tsx`：可选展开的双相机实时缩略图小窗。
+- **`src/components/`（极简白底只读 React 组件）**：
+  - `TopBar.tsx`：高度 44px，纯只读展示 `WS` / `GRBL :8761` 连接状态与龙门实时坐标 / 命中槽位。
+  - `StageViewport.tsx`：全屏挂载 `<div ref>` 容器，把 `LoomStage` 实例化进去，并提供左下角 4 个纯观看控件。
 - **`src/services/stageSocket.ts`**：封装 `/ws/stage` 的断线重连、JSON 收发与二进制相机帧打包发送。
 
 ## 4. 仓库目录蓝图
@@ -106,7 +107,10 @@ virtual-loom-3d/
 │   │   │   ├── __init__.py
 │   │   │   ├── base.py           # DeviceAdapter Protocol
 │   │   │   ├── web_mock.py       # 内置 HTML Canvas 假手机适配器
-│   │   │   └── android_stub.py   # 安卓模拟器适配器骨架 (scrcpy/gRPC 扩展点)
+│   │   │   ├── android_stub.py   # Android Emulator gRPC 会话、触控和重连
+│   │   │   ├── emulator_auth.py  # 本机模拟器 Bearer 发现
+│   │   │   ├── emulator_screen.py # 读取屏幕尺寸、采图与 JPEG 编码
+│   │   │   └── _proto/           # 精简 SDK 消息及控制器客户端
 │   │   ├── routes/
 │   │   │   ├── __init__.py
 │   │   │   ├── slots.py
@@ -139,7 +143,6 @@ virtual-loom-3d/
         ├── types/
         │   └── protocol.ts
         ├── services/
-        │   ├── api.ts
         │   └── stageSocket.ts
         ├── scene/
         │   ├── LoomStage.ts
@@ -152,12 +155,5 @@ virtual-loom-3d/
         │   └── VirtualCameraRig.ts
         └── components/
             ├── TopBar.tsx
-            ├── StageViewport.tsx
-            ├── RightSidebar.tsx
-            ├── CameraPreviewDock.tsx
-            └── tabs/
-                ├── SlotsTab.tsx
-                ├── LogsTab.tsx
-                ├── PowerTab.tsx
-                └── FaultsTab.tsx
+            └── StageViewport.tsx
 ```

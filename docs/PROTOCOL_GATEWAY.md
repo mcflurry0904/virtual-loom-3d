@@ -72,6 +72,10 @@
   "bezel_mm": [1.44, 1.44, 1.44, 1.44],
   "adapter_type": "web_mock",
   "adapter_target": "internal://mock-phone/phone_01",
+  "slot_index": 0,
+  "adb_serial": null,
+  "adapter_connected": true,
+  "adapter_error": null,
   "physical_size_mm": [71.5, 149.6, 8.25],
   "screen_resolution": [1206, 2622],
   "pose": {
@@ -86,6 +90,14 @@
   "pose_drifted": false
 }
 ```
+
+对已有槽位发送下列 `PATCH` 或仅含适配器字段的 `PUT` 可保留原机型和物理标定。
+
+```json
+{"adapter_type":"android_emulator","adapter_target":"grpc://127.0.0.1:8554","adb_serial":"emulator-5554"}
+```
+
+`adb_serial` 可省略。Android 目标默认为 `grpc://127.0.0.1:8554`，也接受 `host:port`。单独更新地址会重建连接。返回成功表示配置已应用，连接状态以 `GET /api/slots` 或舞台事件为准。`slot_index`、`adapter_connected` 与 `adapter_error` 为只读运行时字段。内置手机始终可用。用 `{"adapter_type":"web_mock","mock_mode":"target_grid"}` 或 `feed_scroll` 切回。导出的标定仍使用槽位档案分辨率。
 
 **坐标系约定（必须前后端统一）**：
 - 工作台物理坐标：原点 `(0, 0)` 在左上角（与 `loom-motion` 默认 `phones.yaml` 一致），`+X` 向右，`+Y` 向下（对应屏幕 `v` 增大的方向）。
@@ -135,7 +147,7 @@
 | `GET /api/cameras` | 返回相机信令列表（供 `loom-gateway` 的 `CameraProvider` 原样返回） |
 | `GET /api/cameras/{cam_id}/snapshot.jpg` | 返回最新单帧 JPEG（`cam_id` 为 `sentry` 或 `hand`）。尚未收到任何前端帧时返回一张白底占位提示 JPEG（避免上层崩溃）并附带 `X-Loom-Frame-Placeholder: 1` |
 | `GET /api/cameras/{cam_id}/stream.mjpg` | 标准 `multipart/x-mixed-replace; boundary=frame` MJPEG 视频流，OpenCV `cv2.VideoCapture` 可直接打开 |
-| `PATCH /api/cameras/{cam_id}/config` | 动态修改 `resolution`、`fps`、`fov_deg`、`glare_enabled`、`noise_level`，并通过 `/ws/stage` 通知前端 Three.js 相机生效 |
+| `PATCH /api/cameras/{cam_id}/config` | 动态修改 `resolution`、`fps`、`fov_deg`，并通过 `/ws/stage` 通知前端 Three.js 相机生效 |
 
 `GET /api/cameras` 响应示例：
 ```json

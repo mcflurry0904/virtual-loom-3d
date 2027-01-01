@@ -3,28 +3,18 @@ import { CableHarnessManager, type Wiring } from "./CableHarnessManager";
 import type { Drivetrain } from "./CoreXY";
 import { fitCogHardware } from "./CogHardware";
 import type { GantryBuilder } from "./GantryBuilder";
-import { batchAssembly, disposeAssembly, group, Hardware, part } from "./Hardware";
+import { disposeAssembly, group } from "./Hardware";
 import type { PhoneSlotMesh } from "./PhoneSlotMesh";
+import { addFittings, syncFittings, type Fitting, type FittingDeltas, type VisePart } from "./ViseHardware";
 
 type Point = [number, number, number];
-type VisePart = "phone_vise_base" | "phone_vise_jaw_x" | "phone_vise_jaw_y";
 interface Transform {
   offset_mm: Point;
   coefficients: [Point, Point, Point];
 }
-interface Fitting {
-  parent_part_id: VisePart;
-  name: string;
-  bbox_center_mm: Point;
-  bbox_size_mm: Point;
-  head_center_mm: Point;
-  diameter_mm: number;
-  head_depth_mm: number;
-  shaft_length_mm: number;
-}
 type Kinematics = Record<VisePart | "phone_center", Transform> & {
   fully_open: Record<Exclude<VisePart, "phone_vise_base">, Transform>;
-  fully_open_hardware_delta_mm: Record<Exclude<VisePart, "phone_vise_base">, { knob: Point }>;
+  fully_open_hardware_delta_mm?: Partial<Record<VisePart, FittingDeltas>>;
   hardware_local: Fitting[];
 };
 interface Placement {
@@ -50,7 +40,12 @@ interface CogManifest {
     carriage: { offset_from_state_tick_mm: Point };
     slot: { phone_lift_mm: number; stations: Placement[]; clamp_kinematics: Kinematics };
   };
-  optics: { sentry_frame_mm: Point; hand_carriage_mm: Point; hand_cam_mount_face_carriage_mm: Point };
+  optics: {
+    sentry_frame_mm: Point;
+    hand_carriage_mm: Point;
+    hand_cam_mount_face_carriage_mm: Point;
+    hand_cam_standoff_mm?: number;
+  };
   parts: CogPart[];
   wiring?: Wiring;
   drivetrain?: Drivetrain;
@@ -64,50 +59,6 @@ export function localPosition(rule: Transform, size: Point): THREE.Vector3 {
     pos.setComponent(i, pos.getComponent(i) + w * size[0] + h * size[1] + t * size[2]);
   });
   return pos;
-}
-
-// Alternating crest and root radii give the grip a real serrated silhouette.
-function thumbScrew(parent: THREE.Group, hw: Hardware, spec: Fitting) {
-  const [x, y, z] = spec.head_center_mm;
-  const r = spec.diameter_mm / 2, h = spec.head_depth_mm;
-  const rim = new THREE.Shape();
-  for (let i = 0; i < 80; ++i) {
-    const a = i * Math.PI / 40, radius = i % 2 ? r - 0.32 : r;
-    if (!i) rim.moveTo(radius, 0);
-    else rim.lineTo(Math.cos(a) * radius, Math.sin(a) * radius);
-  }
-  rim.closePath();
-  const grip = new THREE.ExtrudeGeometry(rim, { depth: h - 0.6, bevelEnabled: false });
-  grip.rotateX(-Math.PI / 2);
-  part(parent, grip, hw.steel, x, y - h / 2 + 0.3, z);
-  hw.round(parent, hw.steel, r - 0.35, h, [x, y, z], "y", 48);
-  hw.round(parent, hw.socket, 1.6, 0.05, [x, y + h / 2, z], "y", 6);
-  hw.round(parent, hw.steel, 2, spec.shaft_length_mm,
-    [x, y - (h + spec.shaft_length_mm) / 2, z]);
-}
-
-function addFittings(source: THREE.Group, items: Fitting[]) {
-  const hw = new Hardware();
-  const fixed = group(source, "Vise pads and fasteners");
-  for (const spec of items) {
-    const [x, y, z] = spec.bbox_center_mm;
-    const [w, h, d] = spec.bbox_size_mm;
-    if (spec.name === "knob") {
-      const knob = group(source, "M4 thumb screw");
-      thumbScrew(knob, hw, spec);
-      batchAssembly(knob, new Set());
-    } else if (spec.name.startsWith("pad_")) {
-      hw.block(fixed, hw.rubber, [w, h, d], [x, y, z], 0.22);
-    } else if (spec.name.endsWith("_screw")) {
-      hw.round(fixed, hw.steel, 2, h - 2, [x, y - 1, z]);
-      hw.screw(fixed, [x, y + h / 2 - 2.23, z], "y", 1, w / 2.32);
-    } else if (spec.name.endsWith("_nut")) {
-      hw.round(fixed, hw.steel, w / 2, h, [x, y, z], "y", 6).rotation.y = Math.PI / 6;
-    } else if (spec.name === "nut") {
-      hw.block(fixed, hw.steel, [w, h, d], [x, y, z], 0.6);
-    }
-  }
-  batchAssembly(fixed, new Set());
 }
 
 function place(parent: THREE.Group, item: Placement) {
@@ -131,8 +82,7 @@ class Station {
       // v2 specifies absolute station-local positions, never additive translations.
       const open = !phone && id !== "phone_vise_base";
       node.position.copy(localPosition(open ? this.rules.fully_open[id] : this.rules[id], size));
-      const knob = node.getObjectByName("M4 thumb screw");
-      if (knob) knob.position.fromArray(open ? this.rules.fully_open_hardware_delta_mm[id].knob : [0, 0, 0]);
+      syncFittings(node, open, this.rules.fully_open_hardware_delta_mm?.[id]);
     }
     if (!phone) return;
     if (phone.group.parent !== this.root) this.root.add(phone.group);
@@ -144,11 +94,14 @@ class Station {
   }
 }
 
-/** One permanent v2 assembly per machine. The gantry owns mounted resources. */
+/** Mounted roots share GLB geometry and are retired together. */
 export class CogOverlayManager {
   private readonly abort = new AbortController();
   private readonly stations = new Map<string, Station>();
   private readonly frame = new THREE.Group();
+  private readonly mounted: THREE.Group[] = [];
+  private harness?: CableHarnessManager;
+  private clip?: { node: THREE.Group; z: number; referenceY: number };
 
   constructor(
     private readonly gantry: GantryBuilder,
@@ -159,10 +112,18 @@ export class CogOverlayManager {
     return this.frame.parent ? new THREE.Box3().setFromObject(this.frame) : undefined;
   }
 
-  sync() {
-    for (const [id, station] of this.stations) station.sync(this.phones.get(id));
-    this.gantry.harness?.sync(this.phones);
-  }
+  // A pose tick changes just the clip and the preallocated ribbon. Only a
+  // slot-list change (no pose arguments) can rebuild a USB lead or a vise.
+  readonly sync = (x?: number, y?: number) => {
+    if (x === undefined || y === undefined) {
+      for (const [id, station] of this.stations) station.sync(this.phones.get(id));
+      this.harness?.sync(this.phones);
+      x = this.gantry.xCarriage.position.x;
+      y = this.gantry.yBeam.position.z;
+    }
+    if (this.clip) this.clip.node.position.z = this.clip.z + (y - this.clip.referenceY);
+    this.harness?.update(x, y);
+  };
 
   async load(): Promise<"ready" | "degraded"> {
     const { signal } = this.abort;
@@ -206,6 +167,8 @@ export class CogOverlayManager {
         throw new Error("Inconsistent vise seat and phone centre heights");
       }
       const boom = new THREE.Group(), moving = new THREE.Group();
+      // Include procedural hardware in the rollback if assembly validation fails.
+      pending.add(this.frame, boom, moving);
       const fixed = group(this.frame, "Cog frame", ...frame.position_mm);
       const arm = group(boom, "Cog boom", ...frame.position_mm);
       const head = group(moving, "Cog carriage", ...carriage.offset_from_state_tick_mm);
@@ -232,7 +195,10 @@ export class CogOverlayManager {
           mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry, 35), edges));
         });
         if (spec.anchor === "slot") {
-          addFittings(scene, slot.clamp_kinematics.hardware_local.filter(f => f.parent_part_id === spec.part_id));
+          const rules = slot.clamp_kinematics;
+          const id = spec.part_id as VisePart;
+          addFittings(scene, rules.hardware_local.filter(f => f.parent_part_id === id),
+            rules.fully_open_hardware_delta_mm?.[id]);
         }
         const instances = spec.instances.map(item => {
           const station = spec.anchor === "slot" ? this.stations.get(item.slot_id) : undefined;
@@ -245,34 +211,31 @@ export class CogOverlayManager {
         });
         parts.set(spec.part_id, instances);
       }
-      // The export places this frame instance at Yref. Its parent translates
-      // along Z only, independently of the carriage travelling along X.
-      const bridge = new THREE.Group();
-      bridge.position.copy(fixed.position);
+      pending.updateMatrixWorld(true);
       if (wiring) {
-        const clip = fixed.getObjectByName(wiring.umbilical_flat.clip_instance);
-        if (!clip) throw new Error("Missing moving harness clip");
-        bridge.add(clip);
-        clip.position.z -= wiring.reference_xy_mm[1];
+        const node = parts.get("y_rail_harness_clip")?.find(p => p.name === wiring.umbilical_flat.clip_instance);
+        if (!node) throw new Error("Missing moving harness clip");
+        this.clip = { node, z: node.position.z, referenceY: wiring.reference_xy_mm[1] };
       }
-      for (const root of [this.frame, boom, moving, bridge]) root.updateMatrixWorld(true);
       fitCogHardware(this.gantry, parts, this.frame, boom, moving, {
         sentry: fixed.position.clone().add(new THREE.Vector3(...optics.sentry_frame_mm)),
         hand: head.position.clone().add(new THREE.Vector3(...optics.hand_carriage_mm)),
         face: head.position.clone().add(new THREE.Vector3(...optics.hand_cam_mount_face_carriage_mm)),
+        standoff: optics.hand_cam_standoff_mm ?? 0, // early v2 exports seated the PCB directly
         guideY: head.position.y,
       }, drivetrain, wiring);
       if (wiring) {
         // Keep the tall sentry lead out of the deck's orthographic fit box.
-        const cables = group(this.gantry.root, "Wiring datum", ...frame.position_mm);
-        const harness = new CableHarnessManager(cables, wiring);
-        harness.update(this.gantry.xCarriage.position.x, this.gantry.yBeam.position.z);
-        this.gantry.harness = harness;
+        const cables = group(pending, "Wiring datum", ...frame.position_mm);
+        this.harness = new CableHarnessManager(cables, wiring);
+        this.gantry.syncWiring = this.sync;
+        this.gantry.root.add(cables);
+        this.mounted.push(cables);
       }
-      this.gantry.yBeam.add(bridge);
       this.gantry.root.add(this.frame);
       this.gantry.sentry.add(boom);
       this.gantry.xCarriage.add(moving);
+      this.mounted.push(this.frame, boom, moving);
       pending.clear(); // clones retain their shared buffers and materials
       this.sync();
       const count = manifest.parts.reduce((n, p) => n + p.instances.length, 0);
@@ -285,7 +248,16 @@ export class CogOverlayManager {
 
   dispose() {
     this.abort.abort();
+    this.gantry.syncWiring = undefined;
+    this.harness = undefined;
+    this.clip = undefined;
     for (const phone of this.phones.values()) phone.group.removeFromParent();
     this.stations.clear();
+    if (this.mounted.length) {
+      const retired = new THREE.Group();
+      retired.add(...this.mounted);
+      disposeAssembly(retired);
+      this.mounted.length = 0;
+    }
   }
 }

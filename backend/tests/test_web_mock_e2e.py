@@ -10,7 +10,6 @@ from virtual_loom.adapters.web_mock import WebMockAdapter
 from virtual_loom.app import _simulation_loop
 from virtual_loom.grbl_server import GrblMotionEngine, GrblTcpServer
 from virtual_loom.schemas import MachineConfig, SlotConfig, SlotPose, VirtualRackConfig
-from virtual_loom.stage_bus import StageBus
 from virtual_loom.touch_router import TouchRouter
 from virtual_loom.world import WorldState
 
@@ -70,7 +69,7 @@ async def test_web_mock_e2e_tap_and_swipe_over_tcp() -> None:
     server = GrblTcpServer(engine, host="127.0.0.1", port=0)
     await server.start()
 
-    sim_task = asyncio.create_task(_simulation_loop(engine, world, StageBus()))
+    sim_task = asyncio.create_task(_simulation_loop(engine, world))
 
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.bound_port)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from virtual_loom.adapters import DeviceAdapterManager
+from virtual_loom.adapters.magic_cloth import MagicClothAdapter
 from virtual_loom.schemas import (
     SlotCreateRequest,
     SlotPatchRequest,
@@ -50,13 +51,17 @@ async def export_phones_yaml(request: Request) -> Response:
 @router.post("", response_model=SlotState, status_code=201)
 async def create_slot(request: Request, payload: SlotCreateRequest) -> SlotState:
     world = _get_world(request)
-    try:
-        slot = world.create_slot(payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await _get_adapters(request).ensure_slot(slot)
-    await _broadcast_slots(request, world)
-    return slot
+    adapters = _get_adapters(request)
+    async with adapters.lock:
+        if world.get_slot(payload.slot_id) is not None:
+            raise HTTPException(status_code=409, detail=f"Slot '{payload.slot_id}' already exists")
+        try:
+            slot = world.create_slot(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await adapters.ensure_slot(slot)
+        await _broadcast_slots(request, world)
+        return slot
 
 
 @router.put("/{slot_id}", response_model=SlotState)
@@ -64,13 +69,15 @@ async def upsert_slot(
     request: Request, slot_id: str, payload: SlotUpsertRequest
 ) -> SlotState:
     world = _get_world(request)
-    try:
-        slot = world.upsert_slot(slot_id, payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    await _get_adapters(request).ensure_slot(slot)
-    await _broadcast_slots(request, world)
-    return slot
+    adapters = _get_adapters(request)
+    async with adapters.lock:
+        try:
+            slot = world.upsert_slot(slot_id, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await adapters.ensure_slot(slot)
+        await _broadcast_slots(request, world)
+        return slot
 
 
 @router.patch("/{slot_id}", response_model=SlotState)
@@ -78,22 +85,57 @@ async def patch_slot(
     request: Request, slot_id: str, payload: SlotPatchRequest
 ) -> SlotState:
     world = _get_world(request)
-    try:
-        slot = world.patch_slot(slot_id, payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found") from exc
-    await _get_adapters(request).ensure_slot(slot)
-    await _broadcast_slots(request, world)
-    return slot
+    adapters = _get_adapters(request)
+    async with adapters.lock:
+        try:
+            slot = world.patch_slot(slot_id, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found") from exc
+        await adapters.ensure_slot(slot)
+        await _broadcast_slots(request, world)
+        return slot
+
+
+@router.post("/{slot_id}/screen-frame")
+async def push_screen_frame(request: Request, slot_id: str) -> dict[str, int | str]:
+    jpeg = await request.body()
+    if not jpeg or not jpeg.startswith(b"\xff\xd8"):
+        raise HTTPException(status_code=422, detail="Expected non-empty JPEG payload")
+    world = _get_world(request)
+    adapters = _get_adapters(request)
+    bus = _get_bus(request)
+    async with adapters.lock:
+        slot = world.get_slot(slot_id)
+        if slot is None:
+            raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found")
+        adapter = adapters.get(slot_id)
+        if not isinstance(adapter, MagicClothAdapter):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Slot '{slot_id}' is not using magic_cloth adapter",
+            )
+        became_connected = not adapter.connected or not slot.adapter_connected
+        adapter.connected = True
+        adapter.error = None
+        adapter.set_latest_frame_jpeg(jpeg)
+        if became_connected:
+            slot.adapter_connected = True
+            slot.adapter_error = None
+            await _broadcast_slots(request, world)
+        if bus.has_clients:
+            await bus.broadcast_bytes(bus.screen_frame(slot.slot_index, jpeg))
+    return {"status": "ok", "slot_id": slot_id, "bytes": len(jpeg)}
 
 
 @router.delete("/{slot_id}")
 async def delete_slot(request: Request, slot_id: str) -> dict[str, str]:
     world = _get_world(request)
-    if not world.delete_slot(slot_id):
-        raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found")
-    await _get_adapters(request).remove_slot(slot_id)
-    await _broadcast_slots(request, world)
-    return {"status": "deleted", "slot_id": slot_id}
+    adapters = _get_adapters(request)
+    async with adapters.lock:
+        if not world.delete_slot(slot_id):
+            raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found")
+        await adapters.remove_slot(slot_id)
+        await _broadcast_slots(request, world)
+        return {"status": "deleted", "slot_id": slot_id}

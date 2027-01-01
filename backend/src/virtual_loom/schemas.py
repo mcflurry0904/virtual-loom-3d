@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class WorkArea(BaseModel):
@@ -91,8 +92,7 @@ class CameraConfig(BaseModel):
     position_mm: tuple[float, float, float] | None = None
     look_at_mm: tuple[float, float, float] | None = None
     offset_from_head_mm: tuple[float, float, float] | None = None
-    glare_enabled: bool = False
-    noise_level: float = Field(default=0.0, ge=0.0, le=1.0)
+    look_at_offset_mm: tuple[float, float, float] | None = None
 
 
 class SlotPose(BaseModel):
@@ -111,6 +111,29 @@ class CalibrationPoints(BaseModel):
 
 Bezel = tuple[float, float, float, float]
 Cutout = Literal["pill", "waterdrop", "punch_hole", "none"]
+AdapterType = Literal["web_mock", "android_emulator", "magic_cloth"]
+
+
+def normalize_http_target(target: str) -> str:
+    """Validate an HTTP(S) base URL for Magic Cloth virtual screens."""
+    raw = (target or "http://127.0.0.1:8795").rstrip("/")
+    match = re.fullmatch(r"(https?://)([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\])(?::([0-9]{1,5}))?", raw)
+    if not match:
+        raise ValueError("Magic Cloth adapter_target must be http(s)://host[:port]")
+    port = match[3]
+    if port is not None and not 1 <= int(port) <= 65535:
+        raise ValueError("Magic Cloth adapter_target port out of range")
+    return raw
+
+
+def normalize_grpc_target(target: str) -> str:
+    """Keep credentials, paths and query strings out of public slot addresses."""
+    if not target:
+        return "grpc://127.0.0.1:8554"
+    match = re.fullmatch(r"(?:grpc://)?([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):([0-9]{1,5})", target)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        raise ValueError("Android adapter_target must be grpc://host:port or host:port")
+    return f"grpc://{match[1]}:{int(match[2])}"
 
 
 class DeviceProfile(BaseModel):
@@ -124,6 +147,12 @@ class DeviceProfile(BaseModel):
 
 
 class MountedDevice(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    adapter_type: AdapterType = "web_mock"
+    adapter_target: str = ""
+    adb_serial: str | None = None
+    screen_resolution: tuple[int, int] = (1080, 2400)
     station_mm: tuple[float, float] | None = None
     profile_id: str | None = None
     bezel_mm: Bezel = (0, 0, 0, 0)
@@ -131,16 +160,25 @@ class MountedDevice(BaseModel):
     cutout: Cutout = "none"
     finish: str = "#64748B"
 
+    @model_validator(mode="after")
+    def validate_adapter(self) -> Self:
+        if self.adapter_type == "android_emulator":
+            self.adapter_target = normalize_grpc_target(self.adapter_target)
+            if min(self.screen_resolution) <= 0:
+                raise ValueError("Android screen_resolution must have positive dimensions")
+        elif self.adapter_type == "magic_cloth":
+            self.adapter_target = normalize_http_target(self.adapter_target)
+            if min(self.screen_resolution) <= 0:
+                raise ValueError("Magic Cloth screen_resolution must have positive dimensions")
+        return self
+
 
 class SlotConfig(MountedDevice):
     """Initial slot entry in virtual_rack.yaml."""
 
     slot_id: str
     model_name: str = "Generic-6.7-inch"
-    adapter_type: str = "web_mock"
-    adapter_target: str = ""
     physical_size_mm: tuple[float, float, float] = (72.0, 160.0, 8.2)
-    screen_resolution: tuple[int, int] = (1080, 2400)
     pose: SlotPose
     safe_margin_mm: float = 2.0
     initial_battery_pct: float = 80.0
@@ -156,18 +194,18 @@ class VirtualRackConfig(BaseModel):
     simulation: SimulationConfig = Field(default_factory=SimulationConfig)
     cameras: dict[str, CameraConfig] = Field(default_factory=dict)
     device_profiles: dict[str, DeviceProfile] = Field(default_factory=dict)
-    slots: list[SlotConfig] = Field(default_factory=list)
+    slots: list[SlotConfig] = Field(default_factory=list, max_length=256)
 
 
 class SlotState(MountedDevice):
     """Runtime slot state exposed over REST and /ws/stage."""
 
     slot_id: str
+    slot_index: int = Field(default=0, ge=0, le=255)
+    adapter_connected: bool = False
+    adapter_error: str | None = None
     model_name: str = "Generic-6.7-inch"
-    adapter_type: str = "web_mock"
-    adapter_target: str = ""
     physical_size_mm: tuple[float, float, float] = (72.0, 160.0, 8.2)
-    screen_resolution: tuple[int, int] = (1080, 2400)
     pose: SlotPose
     safe_margin_mm: float = 2.0
     calibration_points: CalibrationPoints
@@ -181,8 +219,9 @@ class SlotUpsertRequest(BaseModel):
     profile_id: str | None = None
     station_mm: tuple[float, float] | None = None
     model_name: str = "Generic-6.7-inch"
-    adapter_type: str = "web_mock"
+    adapter_type: AdapterType = "web_mock"
     adapter_target: str | None = None
+    adb_serial: str | None = None
     physical_size_mm: tuple[float, float, float] = (72.0, 160.0, 8.2)
     screen_resolution: tuple[int, int] = (1080, 2400)
     pose: SlotPose | None = None
@@ -202,8 +241,9 @@ class SlotPatchRequest(BaseModel):
 
     profile_id: str | None = None
     model_name: str | None = None
-    adapter_type: str | None = None
+    adapter_type: AdapterType | None = None
     adapter_target: str | None = None
+    adb_serial: str | None = None
     physical_size_mm: tuple[float, float, float] | None = None
     screen_resolution: tuple[int, int] | None = None
     pose: SlotPose | None = None
@@ -268,8 +308,6 @@ class CameraConfigPatch(BaseModel):
     resolution: tuple[int, int] | None = None
     fps: int | None = Field(default=None, ge=1, le=60)
     fov_deg: float | None = Field(default=None, gt=5.0, lt=160.0)
-    glare_enabled: bool | None = None
-    noise_level: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class FaultConfig(BaseModel):

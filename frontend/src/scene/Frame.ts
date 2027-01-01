@@ -16,16 +16,19 @@ export interface CameraMounts {
   position: MachinePoint;
   target: MachinePoint;
   handOffset: MachinePoint;
+  handTarget: MachinePoint;
   handTargetHeight: number;
 }
 
 export function cameraMounts(wa: WorkArea, cameras?: Record<string, CameraConfig>): CameraMounts {
   const { cx, cz } = frameDimensions(wa);
+  const handTarget: MachinePoint = cameras?.hand?.look_at_offset_mm ?? [0, 0, 13];
   return {
     position: cameras?.sentry?.position_mm ?? [cx, cz, 460],
     target: cameras?.sentry?.look_at_mm ?? [cx, cz, 0],
     handOffset: cameras?.hand?.offset_from_head_mm ?? [0, 45.20386416120654, 78],
-    handTargetHeight: 13,
+    handTarget,
+    handTargetHeight: handTarget[2],
   };
 }
 

@@ -24,7 +24,7 @@ export class Studio {
     scene.environmentIntensity = 0.7;
     scene.environmentRotation.set(0.18, 0.3, -0.26);
     renderer.toneMapping = THREE.NeutralToneMapping;
-    renderer.toneMappingExposure = 1.07;
+    renderer.toneMappingExposure = 1.0;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.shadowMap.autoUpdate = false;

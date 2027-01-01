@@ -1,0 +1,54 @@
+// Copyright (C) 2018 The Android Open Source Project
+// Licensed under the Apache License, Version 2.0
+// http://www.apache.org/licenses/LICENSE-2.0
+// Reduced from emulator/lib/emulator_controller.proto. Preserve SDK field numbers.
+syntax = "proto3";
+package android.emulation.control;
+import "google/protobuf/empty.proto";
+
+service EmulatorController {
+  rpc sendTouch(TouchEvent) returns (google.protobuf.Empty);
+  rpc getDisplayConfigurations(google.protobuf.Empty) returns (DisplayConfigurations);
+  rpc getScreenshot(ImageFormat) returns (Image);
+  rpc streamScreenshot(ImageFormat) returns (stream Image);
+}
+
+message Touch {
+  int32 x = 1;
+  int32 y = 2;
+  int32 identifier = 3;
+  int32 pressure = 4;
+  int32 touch_major = 5;
+  int32 touch_minor = 6;
+}
+message TouchEvent {
+  repeated Touch touches = 1;
+  int32 display = 2;
+}
+message DisplayConfiguration {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 display = 5;
+}
+message DisplayConfigurations {
+  repeated DisplayConfiguration displays = 1;
+}
+message ImageFormat {
+  enum ImgFormat {
+    PNG = 0;
+    RGBA8888 = 1;
+    RGB888 = 2;
+  }
+  ImgFormat format = 1;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 display = 5;
+}
+message Image {
+  ImageFormat format = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  bytes image = 4;
+  uint32 seq = 5;
+  uint64 timestampUs = 6;
+}
