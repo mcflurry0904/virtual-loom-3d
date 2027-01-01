@@ -44,17 +44,20 @@ class DeviceAdapterManager:
         return self._adapters.get(slot_id)
 
     async def _on_status(self, slot_id: str, connected: bool, error: str | None) -> None:
+        payload: dict[str, object] | None = None
         async with self.lock:
-            slot = self._slots[slot_id]
+            slot = self._slots.get(slot_id)
+            if slot is None:
+                return
             slot.adapter_connected = connected
             slot.adapter_error = error
             if self._bus:
-                await self._bus.broadcast_json(
-                    {
-                        "type": "slots_updated",
-                        "slots": [s.model_dump() for s in self._slots.values()],
-                    }
-                )
+                payload = {
+                    "type": "slots_updated",
+                    "slots": [s.model_dump() for s in self._slots.values()],
+                }
+        if self._bus and payload is not None:
+            await self._bus.broadcast_json(payload)
 
     async def ensure_slot(self, slot: SlotState) -> DeviceAdapter:
         self._slots[slot.slot_id] = slot

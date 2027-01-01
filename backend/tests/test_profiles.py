@@ -92,3 +92,63 @@ def test_swap_keeps_station_and_exports_display(world: WorldState) -> None:
         assert client.delete(url).status_code == 200
         restored = client.post("/api/slots", json={"slot_id": "phone_01", "profile_id": "iphone_16_pro"})
         assert restored.json()["station_mm"] == [44, 88]
+
+
+def test_calibration_put_preserves_profile_bezel_appearance_and_thickness(
+    world: WorldState,
+) -> None:
+    app = create_app(
+        world.rack_config, world.machine_config, start_grbl_server=False, start_sim_loop=False
+    )
+    with TestClient(app) as client:
+        slots = {s["slot_id"]: s for s in client.get("/api/slots").json()}
+        p2 = slots["phone_02"]
+        assert p2["profile_id"] == "android_budget_67"
+        assert p2["bezel_mm"] == [3.2, 2.6, 7.8, 2.6]
+        assert p2["physical_size_mm"] == [76.5, 168.0, 8.9]
+
+        # Gateway calibration PUT omits pose, physical_size_mm, profile_id, and bezel_mm.
+        put_resp = client.put(
+            "/api/slots/phone_02",
+            json={
+                "model_name": p2["model_name"],
+                "screen_resolution": p2["screen_resolution"],
+                "safe_margin_mm": p2["safe_margin_mm"],
+                "calibration_points": p2["calibration_points"],
+            },
+        )
+        assert put_resp.status_code == 200
+        updated = put_resp.json()
+        assert updated["profile_id"] == "android_budget_67"
+        assert updated["bezel_mm"] == [3.2, 2.6, 7.8, 2.6]
+        assert updated["corner_radius_mm"] == 5.0
+        assert updated["cutout"] == "waterdrop"
+        assert updated["finish"] == "#647D91"
+        assert updated["physical_size_mm"] == pytest.approx([76.5, 168.0, 8.9])
+        assert updated["pose"]["center_mm"] == pytest.approx(p2["pose"]["center_mm"])
+        assert updated["pose"]["yaw_deg"] == pytest.approx(p2["pose"]["yaw_deg"])
+
+        # Drifted calibration points preserve appearance/bezel/thickness, but clear profile_id.
+        shifted_cal = {
+            "pixel": p2["calibration_points"]["pixel"],
+            "physical_mm": [[x + 2.0, y] for x, y in p2["calibration_points"]["physical_mm"]],
+        }
+        drifted_resp = client.put(
+            "/api/slots/phone_02",
+            json={
+                "model_name": p2["model_name"],
+                "screen_resolution": p2["screen_resolution"],
+                "calibration_points": shifted_cal,
+            },
+        )
+        assert drifted_resp.status_code == 200
+        drifted = drifted_resp.json()
+        assert drifted["profile_id"] is None
+        assert drifted["bezel_mm"] == [3.2, 2.6, 7.8, 2.6]
+        assert drifted["corner_radius_mm"] == 5.0
+        assert drifted["cutout"] == "waterdrop"
+        assert drifted["finish"] == "#647D91"
+        assert drifted["physical_size_mm"] == pytest.approx([76.5, 168.0, 8.9])
+        assert drifted["pose"]["center_mm"] == pytest.approx(
+            [p2["pose"]["center_mm"][0] + 2.0, p2["pose"]["center_mm"][1]]
+        )

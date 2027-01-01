@@ -50,9 +50,10 @@ def main() -> None:
         status = _read_line(sock)
         assert "MPos:" in status, f"Unexpected status: {status!r}"
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for cam_id in ("sentry", "hand"):
         url = f"http://127.0.0.1:8770/api/cameras/{cam_id}/snapshot.jpg"
-        with urllib.request.urlopen(url, timeout=3.0) as resp:
+        with opener.open(url, timeout=3.0) as resp:
             assert resp.status == 200
             assert "X-Loom-Gantry-Pos" in resp.headers
             assert "X-Loom-Frame-Id" in resp.headers

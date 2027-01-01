@@ -24,8 +24,15 @@ from virtual_loom.adapters.emulator_auth import discover_token
 from virtual_loom.adapters.web_mock import WebMockAdapter
 from virtual_loom.app import create_app
 from virtual_loom.routes.stage_ws import stage_websocket
-from virtual_loom.schemas import SlotConfig, SlotPose, VirtualRackConfig
+from virtual_loom.schemas import (
+    MachineConfig,
+    SlotConfig,
+    SlotPose,
+    SlotUpsertRequest,
+    VirtualRackConfig,
+)
 from virtual_loom.stage_bus import StageBus
+from virtual_loom.world import WorldState
 
 TARGET = "grpc://127.0.0.1:8554"
 
@@ -309,3 +316,64 @@ async def test_slow_stage_viewer_cannot_block_ticks_or_other_viewers() -> None:
     finally:
         bus.remove(normal)
         bus.remove(slow)
+
+
+def test_upsert_slot_adapter_switch_and_target_change_resets_connection() -> None:
+    rack = VirtualRackConfig(
+        slots=[
+            SlotConfig(
+                slot_id="phone",
+                pose=SlotPose(center_mm=(50.0, 100.0)),
+                adapter_type="android_emulator",
+                adapter_target=TARGET,
+                adb_serial="emulator-5554",
+            )
+        ]
+    )
+    world = WorldState(rack, MachineConfig())
+    slot = world.slots["phone"]
+    slot.adapter_connected = True
+    slot.adapter_error = "stale error"
+
+    # Changing adapter_target via PUT resets adapter_connected and adapter_error.
+    retargeted = world.upsert_slot(
+        "phone",
+        SlotUpsertRequest(
+            pose=SlotPose(center_mm=(50.0, 100.0)),
+            adapter_target="grpc://127.0.0.1:8555",
+        ),
+    )
+    assert retargeted.adapter_type == "android_emulator"
+    assert retargeted.adapter_target == "grpc://127.0.0.1:8555"
+    assert retargeted.adb_serial == "emulator-5554"
+    assert retargeted.adapter_connected is False
+    assert retargeted.adapter_error is None
+
+    # Changing adb_serial via PUT also resets connection state.
+    retargeted.adapter_connected = True
+    retargeted.adapter_error = "old"
+    reserialed = world.upsert_slot(
+        "phone",
+        SlotUpsertRequest(
+            pose=SlotPose(center_mm=(50.0, 100.0)),
+            adb_serial="emulator-5556",
+        ),
+    )
+    assert reserialed.adapter_target == "grpc://127.0.0.1:8555"
+    assert reserialed.adb_serial == "emulator-5556"
+    assert reserialed.adapter_connected is False
+    assert reserialed.adapter_error is None
+
+    # Switching to web_mock via PUT must not inherit grpc target or adb_serial.
+    switched = world.upsert_slot(
+        "phone",
+        SlotUpsertRequest(
+            pose=SlotPose(center_mm=(50.0, 100.0)),
+            adapter_type="web_mock",
+        ),
+    )
+    assert switched.adapter_type == "web_mock"
+    assert switched.adapter_target == "internal://mock-phone/phone"
+    assert switched.adb_serial is None
+    assert switched.adapter_connected is True
+    assert switched.adapter_error is None

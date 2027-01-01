@@ -44,6 +44,7 @@ class MagicClothAdapter:
         self._queue: asyncio.Queue[tuple[TouchAction, int, int, tuple[int, int]]] = asyncio.Queue(
             maxsize=64
         )
+        self._held: tuple[int, int, tuple[int, int]] | None = None
         self._task: asyncio.Task[None] | None = None
         self._client = httpx.AsyncClient(timeout=2.0, trust_env=False)
 
@@ -58,6 +59,8 @@ class MagicClothAdapter:
                 await self._task
             self._task = None
         await self._client.aclose()
+        self._discard_pending()
+        self._held = None
         self.connected = False
         self._latest = None
 
@@ -82,6 +85,10 @@ class MagicClothAdapter:
         if self._on_status is not None:
             await self._on_status(self.slot_id, connected, error)
 
+    def _discard_pending(self) -> None:
+        while not self._queue.empty():
+            self._queue.get_nowait()
+
     async def inject_touch(
         self,
         action: TouchAction,
@@ -92,10 +99,16 @@ class MagicClothAdapter:
         _ = pointer_id
         item = (action, u, v, self.screen_resolution)
         if self._queue.full():
-            if action == "move":
-                return
-            with suppress(asyncio.QueueEmpty):
-                self._queue.get_nowait()
+            self._discard_pending()
+            if action == "up":
+                self._queue.put_nowait(item)
+            elif self._held is not None:
+                self._queue.put_nowait(("up", *self._held))
+                if action == "down":
+                    self._queue.put_nowait(item)
+            elif action == "down":
+                self._queue.put_nowait(item)
+            return
         self._queue.put_nowait(item)
 
     async def _fetch_initial_frame(self) -> None:
@@ -121,11 +134,15 @@ class MagicClothAdapter:
         url = f"{self.adapter_target}/api/v1/slots/{self.slot_id}/touch"
         while True:
             action, u, v, (sw, sh) = await self._queue.get()
+            if action in ("down", "move"):
+                self._held = (u, v, (sw, sh))
             try:
                 resp = await self._client.post(
                     url,
                     json={"action": action, "u": u, "v": v, "width": sw, "height": sh},
                 )
+                if action == "up" and resp.status_code < 500:
+                    self._held = None
                 if resp.status_code == 200 and resp.content.startswith(b"\xff\xd8"):
                     await self.push_frame(resp.content)
                 elif resp.status_code >= 400:

@@ -3,7 +3,7 @@
 ## 1. 上下游关系
 
 ```text
-             [weaver / loom-eval]
+             [weaver / loom-arena]
                │              ▲
  (REST 控制 + WS 事件)    (数据面直连: MJPEG / Snapshot)
                ▼              │

@@ -1,6 +1,6 @@
 # virtual-loom-3d
 
-Loom 硬件工作站的 3D 虚拟替身。它模拟一台 400x400 mm 的 CoreXY 龙门架、Z 轴触控压头、底部手机矩阵托盘和两台相机，用来在没有真机架时联调 `loom-gateway`、`loom-motion`、`weaver` 和 `loom-eval`。
+Loom 硬件工作站的 3D 虚拟替身。它模拟一台 400x400 mm 的 CoreXY 龙门架、Z 轴触控压头、底部手机矩阵托盘和两台相机，用来在没有真机架时联调 `loom-gateway`、`loom-motion`、`weaver` 和 `loom-arena`。
 
 ## 定位
 

@@ -30,11 +30,8 @@ def _get_bus(request: Request) -> StageBus:
     return request.app.state.stage_bus  # type: ignore[no-any-return]
 
 
-async def _broadcast_slots(request: Request, world: WorldState) -> None:
-    bus = _get_bus(request)
-    await bus.broadcast_json(
-        {"type": "slots_updated", "slots": [s.model_dump() for s in world.list_slots()]}
-    )
+def _slots_payload(world: WorldState) -> dict[str, object]:
+    return {"type": "slots_updated", "slots": [s.model_dump() for s in world.list_slots()]}
 
 
 @router.get("", response_model=list[SlotState])
@@ -52,6 +49,7 @@ async def export_phones_yaml(request: Request) -> Response:
 async def create_slot(request: Request, payload: SlotCreateRequest) -> SlotState:
     world = _get_world(request)
     adapters = _get_adapters(request)
+    bus = _get_bus(request)
     async with adapters.lock:
         if world.get_slot(payload.slot_id) is not None:
             raise HTTPException(status_code=409, detail=f"Slot '{payload.slot_id}' already exists")
@@ -60,8 +58,9 @@ async def create_slot(request: Request, payload: SlotCreateRequest) -> SlotState
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         await adapters.ensure_slot(slot)
-        await _broadcast_slots(request, world)
-        return slot
+        slots_payload = _slots_payload(world)
+    await bus.broadcast_json(slots_payload)
+    return slot
 
 
 @router.put("/{slot_id}", response_model=SlotState)
@@ -70,14 +69,16 @@ async def upsert_slot(
 ) -> SlotState:
     world = _get_world(request)
     adapters = _get_adapters(request)
+    bus = _get_bus(request)
     async with adapters.lock:
         try:
             slot = world.upsert_slot(slot_id, payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         await adapters.ensure_slot(slot)
-        await _broadcast_slots(request, world)
-        return slot
+        slots_payload = _slots_payload(world)
+    await bus.broadcast_json(slots_payload)
+    return slot
 
 
 @router.patch("/{slot_id}", response_model=SlotState)
@@ -86,6 +87,7 @@ async def patch_slot(
 ) -> SlotState:
     world = _get_world(request)
     adapters = _get_adapters(request)
+    bus = _get_bus(request)
     async with adapters.lock:
         try:
             slot = world.patch_slot(slot_id, payload)
@@ -94,8 +96,9 @@ async def patch_slot(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found") from exc
         await adapters.ensure_slot(slot)
-        await _broadcast_slots(request, world)
-        return slot
+        slots_payload = _slots_payload(world)
+    await bus.broadcast_json(slots_payload)
+    return slot
 
 
 @router.post("/{slot_id}/screen-frame")
@@ -106,6 +109,8 @@ async def push_screen_frame(request: Request, slot_id: str) -> dict[str, int | s
     world = _get_world(request)
     adapters = _get_adapters(request)
     bus = _get_bus(request)
+    slots_payload: dict[str, object] | None = None
+    frame_packet: bytes | None = None
     async with adapters.lock:
         slot = world.get_slot(slot_id)
         if slot is None:
@@ -123,9 +128,13 @@ async def push_screen_frame(request: Request, slot_id: str) -> dict[str, int | s
         if became_connected:
             slot.adapter_connected = True
             slot.adapter_error = None
-            await _broadcast_slots(request, world)
+            slots_payload = _slots_payload(world)
         if bus.has_clients:
-            await bus.broadcast_bytes(bus.screen_frame(slot.slot_index, jpeg))
+            frame_packet = bus.screen_frame(slot.slot_index, jpeg)
+    if slots_payload is not None:
+        await bus.broadcast_json(slots_payload)
+    if frame_packet is not None:
+        await bus.broadcast_bytes(frame_packet)
     return {"status": "ok", "slot_id": slot_id, "bytes": len(jpeg)}
 
 
@@ -133,9 +142,11 @@ async def push_screen_frame(request: Request, slot_id: str) -> dict[str, int | s
 async def delete_slot(request: Request, slot_id: str) -> dict[str, str]:
     world = _get_world(request)
     adapters = _get_adapters(request)
+    bus = _get_bus(request)
     async with adapters.lock:
         if not world.delete_slot(slot_id):
             raise HTTPException(status_code=404, detail=f"Slot '{slot_id}' not found")
         await adapters.remove_slot(slot_id)
-        await _broadcast_slots(request, world)
-        return {"status": "deleted", "slot_id": slot_id}
+        slots_payload = _slots_payload(world)
+    await bus.broadcast_json(slots_payload)
+    return {"status": "deleted", "slot_id": slot_id}

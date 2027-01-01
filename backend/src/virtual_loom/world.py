@@ -15,6 +15,7 @@ from virtual_loom.geometry import (
 )
 from virtual_loom.schemas import (
     CameraConfig,
+    DeviceProfile,
     FaultConfig,
     GantryState,
     GCodeLogEntry,
@@ -24,6 +25,7 @@ from virtual_loom.schemas import (
     SlotConfig,
     SlotCreateRequest,
     SlotPatchRequest,
+    SlotPose,
     SlotState,
     SlotUpsertRequest,
     VirtualRackConfig,
@@ -110,6 +112,28 @@ class WorldState:
                 return index
         raise ValueError("No free screen channels in the 8-bit slot index space")
 
+    @staticmethod
+    def _matches_profile(
+        profile: DeviceProfile,
+        station: tuple[float, float] | None,
+        size: tuple[float, float, float],
+        resolution: tuple[int, int],
+        pose: SlotPose,
+    ) -> bool:
+        if tuple(resolution) != profile.screen_resolution:
+            return False
+        if any(abs(a - b) > 1e-3 for a, b in zip(size, profile.body_size_mm, strict=True)):
+            return False
+        if station is not None:
+            nominal = station_to_pose(station, profile.body_size_mm)
+            if (
+                abs(pose.center_mm[0] - nominal.center_mm[0]) > 1e-3
+                or abs(pose.center_mm[1] - nominal.center_mm[1]) > 1e-3
+                or abs(pose.yaw_deg - nominal.yaw_deg) > 1e-3
+            ):
+                return False
+        return True
+
     def upsert_slot(self, slot_id: str, req: SlotUpsertRequest) -> SlotState:
         # Adapter-only PUTs must not reset the current device profile or calibration.
         if slot_id in self.slots and req.model_fields_set <= {
@@ -123,13 +147,34 @@ class WorldState:
         data["slot_id"] = slot_id
         data["station_mm"] = station
         if existing is not None:
-            # Preserve simulator-only adapter fields when a gateway calibration PUT omits them.
-            for field in ("adapter_type", "adapter_target", "adb_serial"):
-                if field not in req.model_fields_set:
-                    val = getattr(existing, field)
-                    if val is not None:
-                        data[field] = val
-            mock_mode = existing.mock_mode if "mock_mode" not in req.model_fields_set else req.mock_mode
+            # Preserve simulator-only adapter fields when a gateway calibration PUT omits them,
+            # without carrying target/serial across an adapter_type switch.
+            adapter_type = (
+                req.adapter_type if "adapter_type" in req.model_fields_set else existing.adapter_type
+            )
+            data["adapter_type"] = adapter_type
+            switching = adapter_type != existing.adapter_type
+            if not switching:
+                if "adapter_target" not in req.model_fields_set and existing.adapter_target:
+                    data["adapter_target"] = existing.adapter_target
+                if "adb_serial" not in req.model_fields_set and existing.adb_serial is not None:
+                    data["adb_serial"] = existing.adb_serial
+            mock_mode = (
+                existing.mock_mode if "mock_mode" not in req.model_fields_set else req.mock_mode
+            )
+            if req.profile_id is None:
+                if "model_name" not in req.model_fields_set:
+                    data["model_name"] = existing.model_name
+                if "screen_resolution" not in req.model_fields_set:
+                    data["screen_resolution"] = existing.screen_resolution
+                if "safe_margin_mm" not in req.model_fields_set:
+                    data["safe_margin_mm"] = existing.safe_margin_mm
+                if "physical_size_mm" not in req.model_fields_set:
+                    data["physical_size_mm"] = existing.physical_size_mm
+                data["bezel_mm"] = existing.bezel_mm
+                data["corner_radius_mm"] = existing.corner_radius_mm
+                data["cutout"] = existing.cutout
+                data["finish"] = existing.finish
         else:
             mock_mode = req.mock_mode
         if req.profile_id is not None:
@@ -137,17 +182,38 @@ class WorldState:
                 raise ValueError("A profiled phone requires station_mm")
             data.update(mounted_profile(self.rack_config.device_profiles, req.profile_id, station))
         elif req.pose is None and req.calibration_points is not None:
+            bezel = existing.bezel_mm if existing is not None else (0.0, 0.0, 0.0, 0.0)
+            thickness = (
+                req.physical_size_mm[2]
+                if existing is None or "physical_size_mm" in req.model_fields_set
+                else existing.physical_size_mm[2]
+            )
             data["pose"], data["physical_size_mm"] = calibration_to_body(
-                req.calibration_points, req.physical_size_mm[2], (0, 0, 0, 0)
+                req.calibration_points, thickness, bezel
             )
         elif req.pose is None and station is not None:
-            data["pose"] = station_to_pose(station, req.physical_size_mm)
+            data["pose"] = station_to_pose(station, data["physical_size_mm"])
         elif req.pose is None:
             raise ValueError("Either pose or calibration_points must be provided")
+        if existing is not None and req.profile_id is None and existing.profile_id is not None:
+            profile = self.rack_config.device_profiles.get(existing.profile_id)
+            if profile is not None and self._matches_profile(
+                profile,
+                station,
+                tuple(data["physical_size_mm"]),
+                tuple(data["screen_resolution"]),
+                SlotPose.model_validate(data["pose"]),
+            ):
+                data["profile_id"] = existing.profile_id
         slot = _slot_from_config(SlotConfig.model_validate(data), self._slot_index(slot_id))
         slot.mock_mode = mock_mode
         slot.pose_drifted = bool(req.pose_drifted)
-        if existing is not None and slot.adapter_type == existing.adapter_type:
+        if (
+            existing is not None
+            and slot.adapter_type == existing.adapter_type
+            and slot.adapter_target == existing.adapter_target
+            and slot.adb_serial == existing.adb_serial
+        ):
             slot.adapter_connected = existing.adapter_connected
             slot.adapter_error = existing.adapter_error
         if req.calibration_points is not None and not req.profile_id:
