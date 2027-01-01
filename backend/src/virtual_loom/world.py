@@ -117,10 +117,21 @@ class WorldState:
         }:
             patch = SlotPatchRequest.model_validate(req.model_dump(exclude_unset=True))
             return self.patch_slot(slot_id, patch)
+        existing = self.slots.get(slot_id)
         station = self.stations.get(slot_id, req.station_mm)
         data = req.model_dump(exclude_none=True)
         data["slot_id"] = slot_id
         data["station_mm"] = station
+        if existing is not None:
+            # Preserve simulator-only adapter fields when a gateway calibration PUT omits them.
+            for field in ("adapter_type", "adapter_target", "adb_serial"):
+                if field not in req.model_fields_set:
+                    val = getattr(existing, field)
+                    if val is not None:
+                        data[field] = val
+            mock_mode = existing.mock_mode if "mock_mode" not in req.model_fields_set else req.mock_mode
+        else:
+            mock_mode = req.mock_mode
         if req.profile_id is not None:
             if station is None:
                 raise ValueError("A profiled phone requires station_mm")
@@ -134,8 +145,11 @@ class WorldState:
         elif req.pose is None:
             raise ValueError("Either pose or calibration_points must be provided")
         slot = _slot_from_config(SlotConfig.model_validate(data), self._slot_index(slot_id))
-        slot.mock_mode = req.mock_mode
+        slot.mock_mode = mock_mode
         slot.pose_drifted = bool(req.pose_drifted)
+        if existing is not None and slot.adapter_type == existing.adapter_type:
+            slot.adapter_connected = existing.adapter_connected
+            slot.adapter_error = existing.adapter_error
         if req.calibration_points is not None and not req.profile_id:
             slot.calibration_points = req.calibration_points
         self.slots[slot_id] = slot

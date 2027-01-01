@@ -254,6 +254,39 @@ async def test_switch_during_contact_does_not_block_motion(controller: MagicMock
         assert [event[0] for event in mock.events] == ["down", "up"]
 
 
+async def test_upsert_slot_preserves_adapter_when_omitted(controller: MagicMock) -> None:
+    config = SlotConfig(
+        slot_id="phone",
+        pose=SlotPose(center_mm=(50, 100)),
+        adapter_type="android_emulator",
+        adapter_target=TARGET,
+        adb_serial="emulator-5554",
+    )
+    app = create_app(VirtualRackConfig(slots=[config]), start_grbl_server=False, start_sim_loop=False)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api,
+    ):
+        await _until(lambda: app.state.world.slots["phone"].adapter_connected)
+        original = app.state.adapters.get("phone")
+        payload = {
+            "screen_resolution": [1080, 2400],
+            "physical_size_mm": [71.5, 149.6, 8.2],
+            "calibration_points": {
+                "pixel": [[0, 0], [1080, 0], [1080, 2400], [0, 2400]],
+                "physical_mm": [[15, 25], [86, 25], [86, 174], [15, 174]],
+            },
+        }
+        response = await api.put("/api/slots/phone", json=payload)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["adapter_type"] == "android_emulator"
+        assert body["adapter_target"] == TARGET
+        assert body["adb_serial"] == "emulator-5554"
+        assert body["adapter_connected"] is True
+        assert app.state.adapters.get("phone") is original
+
+
 async def test_slow_stage_viewer_cannot_block_ticks_or_other_viewers() -> None:
     bus = StageBus()
     slow, normal = AsyncMock(spec=WebSocket), AsyncMock(spec=WebSocket)
